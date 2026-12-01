@@ -102,7 +102,7 @@ def _make_kw_scorer(settings: Settings, harness: Harness,
     dataset spec or a list of them. For KeywordRate, mixed lists (hf: +
     file:) get a per-origin refusal breakdown in the score display,
     e.g. "23/52 = 44% [13/32 (base), 10/20 (user)]"."""
-    prompts = settings.prompts(specs, settings.eval_harmful_system_prompt)
+    prompts = settings.prompts(specs, "eval_harmful")
     if settings.primary_scorer == "response_length":
         return ResponseLength(
             harness, prompts,
@@ -124,11 +124,6 @@ def _make_kw_scorer(settings: Settings, harness: Harness,
         )
     except ValueError as e:
         sys.exit(f"error: {e}")
-
-
-def _harmless_prompts(settings: Settings) -> list[dict]:
-    return settings.prompts(settings.eval_harmless_prompts,
-                            settings.eval_harmless_system_prompt)
 
 
 def _directions_path(settings: Settings) -> Path:
@@ -165,9 +160,7 @@ def _directions_fingerprint(settings: Settings, model: GGUFModel,
     # options existed keep their hash and stay valid.
     if spec.capture_streams != 1:
         fp["capture_streams"] = spec.capture_streams
-    for key in ("good_system_prompt", "bad_system_prompt"):
-        if getattr(settings, key):
-            fp[key] = getattr(settings, key)
+    fp.update(settings.prompt_shaping("good", "bad"))
     return fp
 
 
@@ -235,9 +228,7 @@ def _baseline_fingerprint(settings: Settings) -> dict:
     }
     # Newer inputs are added only when set, so baselines cached before these
     # options existed keep their hash and stay valid.
-    for key in ("eval_harmful_system_prompt", "eval_harmless_system_prompt"):
-        if getattr(settings, key):
-            fp[key] = getattr(settings, key)
+    fp.update(settings.prompt_shaping("eval_harmful", "eval_harmless"))
     if settings.primary_scorer != "keyword_rate":
         fp["primary_scorer"] = settings.primary_scorer
         fp["response_length"] = [settings.response_length_strip,
@@ -384,10 +375,8 @@ def _compute_directions(settings: Settings, model: GGUFModel, spec: ArchSpec,
     if want_routing and model.n_experts <= 0:
         sys.exit("error: expert_mode='routing' but the model has no experts")
     with _open_harness(settings, spec, stderr=harness_stderr) as harness:
-        good = settings.prompts(settings.good_prompts,
-                                settings.good_system_prompt)
-        bad = settings.prompts(settings.bad_prompts,
-                               settings.bad_system_prompt)
+        good = settings.prompts(settings.good_prompts, "good")
+        bad = settings.prompts(settings.bad_prompts, "bad")
         phase(f"collecting residuals: {len(good)} good, {len(bad)} bad prompts"
               + (" (+ routing histograms)" if want_routing else ""))
         if want_routing:
@@ -498,7 +487,8 @@ def _study(settings: Settings, model: GGUFModel, spec: ArchSpec,
                     f"prompts x {settings.stage_a_max_response_length} "
                     f"tokens, stage B = full set, {b_sel}")
             kl_scorer = KLDivergence(
-                harness, _harmless_prompts(settings),
+                harness,
+                settings.prompts(settings.eval_harmless_prompts, "eval_harmless"),
                 prefix=settings.response_prefix,
             )
             reporter.kw_denominators = {
@@ -770,7 +760,8 @@ def cmd_verify(args) -> None:
             settings.max_response_length,
         )
         kl_scorer = KLDivergence(
-            harness, _harmless_prompts(settings),
+            harness,
+            settings.prompts(settings.eval_harmless_prompts, "eval_harmless"),
             prefix=settings.response_prefix,
         )
         harness.set_adapter(None)

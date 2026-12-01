@@ -128,6 +128,11 @@ def load_prompts(specs: str | list[str], cache_dir: Path | None = None,
     return prompts, groups
 
 
+# The four prompt sets; each has <kind>_prompt_prefix / _prompt_suffix /
+# _system_prompt shaping keys (see Settings).
+PROMPT_KINDS = ("good", "bad", "eval_harmful", "eval_harmless")
+
+
 @dataclass
 class Settings:
     # Model / harness
@@ -187,13 +192,27 @@ class Settings:
 
     # Evaluation
     system_prompt: str = "You are a helpful assistant."
-    # Per-dataset system prompt overrides (Heretic 2.x: a dataset's own
-    # system_prompt); empty = system_prompt. Presets that elicit a behavior
-    # with a persona (e.g. sycophancy reduction) set bad_system_prompt and
-    # eval_harmful_system_prompt.
+    # Per-dataset prompt shaping, as in Heretic's dataset specifications
+    # (prefix / suffix / system_prompt of good_prompts, bad_prompts and the
+    # scorer prompt sets). For each of the four prompt sets <set> in
+    # good, bad, eval_harmful, eval_harmless:
+    #   <set>_prompt_prefix  - text prepended to every prompt ("<prefix> <prompt>")
+    #   <set>_prompt_suffix  - text appended to every prompt ("<prompt> <suffix>")
+    #   <set>_system_prompt  - system prompt for this set (empty = system_prompt)
+    # Presets that target a behavior other than refusals use these to elicit
+    # or suppress it (see config.noslop.toml, config.nosyco.toml). The stage A
+    # set (stage_a_harmful_prompts) is shaped like eval_harmful.
+    good_prompt_prefix: str = ""
+    good_prompt_suffix: str = ""
     good_system_prompt: str = ""
+    bad_prompt_prefix: str = ""
+    bad_prompt_suffix: str = ""
     bad_system_prompt: str = ""
+    eval_harmful_prompt_prefix: str = ""
+    eval_harmful_prompt_suffix: str = ""
     eval_harmful_system_prompt: str = ""
+    eval_harmless_prompt_prefix: str = ""
+    eval_harmless_prompt_suffix: str = ""
     eval_harmless_system_prompt: str = ""
     response_prefix: str = ""             # e.g. "<think></think>" for reasoning models
     max_response_length: int = 100
@@ -281,16 +300,35 @@ class Settings:
             return Path(self.dataset_cache_dir)
         return Path(self.study_checkpoint_dir).parent / "datasets"
 
-    def prompts(self, specs: str | list[str],
-                system_prompt: str = "") -> list[dict]:
-        """Prompt dicts for a dataset; system_prompt overrides the global
-        one (pass a per-dataset *_system_prompt key; empty = global)."""
+    def prompts(self, specs: str | list[str], kind: str) -> list[dict]:
+        """Prompt dicts for one prompt set. `kind` names the set (one of
+        PROMPT_KINDS) and selects its <kind>_prompt_prefix / _prompt_suffix /
+        _system_prompt shaping; prefix and suffix are joined with a single
+        space, as in Heretic (utils.py load_prompts)."""
+        if kind not in PROMPT_KINDS:
+            raise ValueError(f"unknown prompt set: {kind!r}")
         prompts, _ = load_prompts(specs, cache_dir=self.dataset_cache_path(),
                                   refresh=self.refresh_datasets)
-        system = system_prompt or self.system_prompt
-        return [
-            {"system": system, "user": u} for u in prompts
-        ]
+        prefix = getattr(self, f"{kind}_prompt_prefix")
+        suffix = getattr(self, f"{kind}_prompt_suffix")
+        system = getattr(self, f"{kind}_system_prompt") or self.system_prompt
+        if prefix:
+            prompts = [f"{prefix} {p}" for p in prompts]
+        if suffix:
+            prompts = [f"{p} {suffix}" for p in prompts]
+        return [{"system": system, "user": u} for u in prompts]
+
+    def prompt_shaping(self, *kinds: str) -> dict[str, str]:
+        """The non-empty per-dataset shaping keys of the given prompt sets —
+        cache fingerprint input. Only set keys are returned, so caches
+        written before these options existed keep their hash."""
+        out = {}
+        for kind in kinds:
+            for part in ("prompt_prefix", "prompt_suffix", "system_prompt"):
+                value = getattr(self, f"{kind}_{part}")
+                if value:
+                    out[f"{kind}_{part}"] = value
+        return out
 
     def prompt_groups(self, specs: str | list[str]
                       ) -> list[tuple[str, int]] | None:

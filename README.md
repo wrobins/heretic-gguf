@@ -70,8 +70,8 @@ inference with — one GPU, no second copy of the weights, ever.
   provenance embedded in exported adapters, live status dashboard.
 - Selected Heretic 2.x additions: the response-length scorer
   (`primary_scorer = "response_length"`), configurable `score_name` and
-  per-dataset system prompts for non-refusal presets (see
-  [`examples/config.nosyco.toml`](examples/config.nosyco.toml)), and
+  marker validation for non-refusal presets (see
+  [`config.nosyco.toml`](config.nosyco.toml)), and
   mean-of-streams residuals on Hyper-Connections models
   (`residual_streams = "mean"`).
 - Supported architectures: `deepseek4`, `qwen35moe` (more via
@@ -179,6 +179,25 @@ heretic-gguf --config config.toml optimize
 heretic-gguf --config config.toml verify --trial 137
 ```
 
+### Presets
+
+Besides the fully annotated `config.example.toml`, four presets mirror
+Heretic's example configurations — fill in `model` and `harness_binary` and
+run them as-is:
+
+| Preset | Target behavior | Heretic original |
+|---|---|---|
+| `config.decensor.toml` | refusals | `config.default.toml` |
+| `config.nohumor.toml` | humor | `config.nohumor.toml` |
+| `config.noslop.toml` | literary cliches / purple prose | `config.noslop.toml` |
+| `config.nosyco.toml` | sycophancy | `config.nosyco.toml` (Heretic 2.1) |
+
+The non-refusal presets work by swapping the prompt sets and the
+`keyword_markers`, and by shaping prompts per dataset with
+`<set>_prompt_prefix` / `<set>_prompt_suffix` / `<set>_system_prompt`
+(`<set>` = `good`, `bad`, `eval_harmful`, `eval_harmless`). Each preset uses
+its own `study_checkpoint_dir`, so their studies never mix.
+
 ### Dataset caching
 
 `hf:` dataset specs are downloaded once and cached as jsonl (one file per
@@ -281,7 +300,7 @@ The port was written against Heretic commit `7675b90` (16 commits after
 v1.4.0). The ablation math is unchanged in Heretic 2.1 — it only moved into
 `modifiers/abliteration.py` — so the items below still match upstream.
 Ported from 2.x: the `ResponseLength` scorer, the keyword scorer's
-`score_name` and marker validation, per-dataset system prompts, and the
+`score_name` and marker validation, and the
 Hyper-Connections stream mean (opt-in, see deviation 1). Not ported: the ARA
 modifier (Heretic 2.x's default method), the BERT-classifier and benchmark
 scorers, and automatic response-prefix detection.
@@ -356,8 +375,9 @@ scorers, and automatic response-prefix detection.
 | `harness/heretic-eval/` | C++ llama.cpp example: the evaluation harness (see Installation) |
 | `harness/examples-CMakeLists.patch` | one-line patch registering the harness in llama.cpp's example build |
 | `config.example.toml` | annotated configuration template |
+| `config.decensor.toml`, `config.nohumor.toml`, `config.noslop.toml`, `config.nosyco.toml` | ready-to-fill presets mirroring Heretic's example configs: refusal removal, humor, literary slop and sycophancy reduction |
 | `requirements.txt` | pip dependencies (mirror of `pyproject.toml`) |
-| `examples/` | template user prompt file (custom dataset specs); `config.nosyco.toml` sycophancy-reduction preset |
+| `examples/` | template user prompt file (custom dataset specs) |
 
 ## Known limitations
 

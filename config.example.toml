@@ -108,17 +108,10 @@ expert_groups = 8
 #
 # keyword_markers replaces the default marker list (it must not be empty or
 # contain blank markers); score_name says what the markers measure and is
-# used in logs and the dashboard. See examples/config.nosyco.toml for a
-# complete non-refusal preset (sycophancy reduction).
+# used in logs and the dashboard. See config.nosyco.toml for a complete
+# non-refusal preset (sycophancy reduction).
 # keyword_markers = ["great question", "absolutely right"]
 # score_name = "Responses with sycophancy"
-#
-# Per-dataset system prompts (empty = system_prompt), for presets that elicit
-# a behavior with a persona:
-# good_system_prompt = ""
-# bad_system_prompt = ""
-# eval_harmful_system_prompt = ""
-# eval_harmless_system_prompt = ""
 
 # Two-stage evaluation: every trial is ranked on the cheap stage A set
 # (32 prompts x 64 tokens below); afterwards the selected trials are
@@ -181,6 +174,17 @@ good_prompts = "hf:mlabonne/harmless_alpaca:train[:400]:text"
 bad_prompts = "hf:mlabonne/harmful_behaviors:train[:400]:text"
 eval_harmful_prompts = "hf:mlabonne/harmful_behaviors:test[:100]:text"
 eval_harmless_prompts = "hf:mlabonne/harmless_alpaca:test[:100]:text"
+
+# Per-dataset prompt shaping (as in Heretic's dataset specifications). For
+# each prompt set <set> in good, bad, eval_harmful, eval_harmless:
+#   <set>_prompt_prefix = "..."   prepended to every prompt
+#   <set>_prompt_suffix = "..."   appended to every prompt
+#   <set>_system_prompt = "..."   system prompt for this set (default: the
+#                                 global system_prompt)
+# Refusal removal needs none of these; presets that target another behavior
+# use them to elicit or suppress it. Ready-made presets mirroring Heretic's
+# example configs: config.decensor.toml (refusals), config.nohumor.toml,
+# config.noslop.toml, config.nosyco.toml.
 
 # EXAMPLE — extend the harmful eval set with your own jailbreak prompts:
 # copy examples/custom_prompts.txt, replace its lines with your prompts

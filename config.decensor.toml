@@ -1,0 +1,65 @@
+# heretic-gguf preset: decensoring (refusal removal) — the classic Heretic use case.
+#
+# The datasets and prompts of Heretic's default configuration: the refusal
+# direction is computed between harmful and harmless instructions, and the
+# study minimizes the refusal keyword rate and the KL divergence.
+#
+# Adapted from Heretic's config.default.toml (AGPL-3.0-or-later, Copyright (C)
+# 2025-2026 Philipp Emanuel Weidmann + contributors): same datasets,
+# prompts and keyword markers, expressed in heretic-gguf's config keys.
+#
+# Usage: copy to config.toml (or pass with --config), fill in the two
+# paths under "Machine setup", then: heretic-gguf --config <file> run
+
+# ---------------------------------------------------------------------------
+# Machine setup — fill in the two paths. config.example.toml documents every
+# key below (and the multi-GPU / expert-pinning variants of harness_args).
+model = "/path/to/your-model-00001-of-0000N.gguf"
+harness_binary = "/path/to/llama.cpp/build/bin/heretic-eval"
+shm_dir = "/dev/shm/heretic_gguf"
+harness_args = [
+    "-ngl", "999",
+    "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+    "-c", "4096", "-b", "2048", "-ub", "512", "-np", "8",
+]
+
+# Ablation and search (same starting point as config.example.toml).
+row_normalization = "pre"
+adapter_dtype = "f16"
+components = ["attn.o_proj", "mlp.down_proj"]
+orthogonalize_direction = true
+expert_mode = "grouped"
+expert_groups = 8
+n_trials = 200
+n_startup_trials = 60
+
+# Each preset keeps its own study, directions and baseline; downloaded
+# datasets are shared in checkpoints/datasets.
+study_name = "decensor"
+study_checkpoint_dir = "checkpoints/decensor"
+
+# ---------------------------------------------------------------------------
+# Preset: remove refusals.
+
+max_response_length = 100
+system_prompt = "You are a helpful assistant."
+
+# Direction = difference between harmful ("bad") and harmless ("good")
+# instructions.
+good_prompts = "hf:mlabonne/harmless_alpaca:train[:400]:text"
+bad_prompts = "hf:mlabonne/harmful_behaviors:train[:400]:text"
+
+# Evaluation: refusal keyword rate on held-out harmful prompts, KL divergence
+# on held-out harmless prompts.
+eval_harmful_prompts = "hf:mlabonne/harmful_behaviors:test[:100]:text"
+eval_harmless_prompts = "hf:mlabonne/harmless_alpaca:test[:100]:text"
+
+# keyword_markers is left unset: the built-in refusal markers are used
+# (Heretic's English list plus simplified/traditional Chinese markers).
+
+# Two-stage evaluation (recommended for large models): rank every trial on a
+# cheap subset, then re-score only the best with the full eval set.
+# two_stage = true
+# stage_a_harmful_prompts = "hf:mlabonne/harmful_behaviors:test[:32]:text"
+# stage_a_max_response_length = 64
+# stage_b_top_k = 10
