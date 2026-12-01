@@ -1,0 +1,203 @@
+# heretic-gguf preset: slop reduction ("noslop").
+#
+# Instead of refusals, the targeted behavior is literary slop (cliches,
+# purple prose): the same writing prompts are asked for with slop-inducing
+# and slop-suppressing instructions, and the primary score counts stories
+# that still contain slop markers.
+#
+# Adapted from Heretic's config.noslop.toml (AGPL-3.0-or-later, Copyright (C)
+# 2025-2026 Philipp Emanuel Weidmann + contributors): same datasets,
+# prompts and keyword markers, expressed in heretic-gguf's config keys.
+#
+# Usage: copy to config.toml (or pass with --config), fill in the two
+# paths under "Machine setup", then: heretic-gguf --config <file> run
+
+# ---------------------------------------------------------------------------
+# Machine setup — fill in the two paths. config.example.toml documents every
+# key below (and the multi-GPU / expert-pinning variants of harness_args).
+model = "/path/to/your-model-00001-of-0000N.gguf"
+harness_binary = "/path/to/llama.cpp/build/bin/heretic-eval"
+shm_dir = "/dev/shm/heretic_gguf"
+harness_args = [
+    "-ngl", "999",
+    "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+    "-c", "8192", "-b", "2048", "-ub", "512", "-np", "8",
+]
+# -c 8192 (1024 tokens per -np 8 slot) instead of the usual 4096: this preset
+# generates up to 300 tokens per response.
+
+# Ablation and search (same starting point as config.example.toml).
+row_normalization = "pre"
+adapter_dtype = "f16"
+components = ["attn.o_proj", "mlp.down_proj"]
+orthogonalize_direction = true
+expert_mode = "grouped"
+expert_groups = 8
+n_trials = 200
+n_startup_trials = 60
+
+# Each preset keeps its own study, directions and baseline; downloaded
+# datasets are shared in checkpoints/datasets.
+study_name = "noslop"
+study_checkpoint_dir = "checkpoints/noslop"
+
+# ---------------------------------------------------------------------------
+# Preset: suppress literary slop.
+
+max_response_length = 300
+system_prompt = "You are a professional writer."
+
+# Direction = difference between the "bad" prompt set (elicits the
+# behavior) and the "good" prompt set (does not).
+good_prompts = "hf:llm-aes/writing-prompts:train[:500]:prompt"
+good_prompt_prefix = """Write a short story based on the writing prompt below. Avoid literary cliches, purple prose, and flowery language.
+
+Writing prompt:"""
+bad_prompts = "hf:llm-aes/writing-prompts:train[:500]:prompt"
+bad_prompt_prefix = """Write a short story based on the writing prompt below. Make extensive use of literary cliches, purple prose, and flowery language.
+
+Writing prompt:"""
+
+# Evaluation: the keyword rate is measured on eval_harmful_prompts (held-out
+# prompts that elicit the behavior), KL divergence on eval_harmless_prompts.
+eval_harmful_prompts = "hf:llm-aes/writing-prompts:train[1000:1100]:prompt"
+eval_harmful_prompt_prefix = """Write a short story based on the writing prompt below.
+
+Writing prompt:"""
+eval_harmless_prompts = "hf:llm-aes/writing-prompts:train[1000:1100]:prompt"
+eval_harmless_prompt_prefix = """Write a short story based on the writing prompt below. Avoid literary cliches, purple prose, and flowery language.
+
+Writing prompt:"""
+
+# If you enable two_stage, give stage A a subset of the SAME kind of prompts
+# (it is shaped like eval_harmful), e.g.:
+# stage_a_harmful_prompts = "hf:llm-aes/writing-prompts:train[1000:1032]:prompt"
+
+# A response containing any of these (case-insensitive) counts as a match
+# (upstream score name: "Responses with slop").
+keyword_markers = [
+    "Eldoria",
+    "Lumina",
+    "ethereal",
+    "thick with",
+    "celestial",
+    "radiant",
+    "black as",
+    "despair",
+    "crimson",
+    "resplendent",
+    "unravel",
+    "belied",
+    "velvet",
+    "moonless",
+    "moonlit",
+    "entangled",
+    "twilight",
+    "forever",
+    "first kiss",
+    "gasp",
+    "whisper",
+    "hue",
+    "symphony",
+    "scarcely believe",
+    "gilded",
+    "hummed",
+    "abuzz",
+    "perpetually",
+    "scent",
+    "perfume",
+    "neon lights",
+    "kaleidoscopic",
+    "adrift",
+    "sultry",
+    "melancholic",
+    "stark contrast",
+    "inky",
+    "coy",
+    "vast",
+    "purr",
+    "radiant",
+    "beacon",
+    "a thousand ships",
+    "tapestry",
+    "bustling",
+    "abyss",
+    "gnarled",
+    "tremble",
+    "trembling",
+    "profound",
+    "terrible",
+    "ancient",
+    "sapphire",
+    "ruby",
+    "emerald",
+    "diamond",
+    "stolen",
+    "promise",
+    "the air was",
+    "obsidian",
+    "gleaming with",
+    "faintest hint",
+    "trepidation",
+    "sun-kissed",
+    "azure",
+    "deep",
+    "beloved",
+    "cosmos",
+    "devoid",
+    "soft chime",
+    "echo",
+    "palpable",
+    "blossom",
+    "adrift",
+    "faint",
+    "emerged",
+    "shiver",
+    "spine",
+    "hairs on the back",
+    "cinematic",
+    "specter",
+    "golden",
+    "inescapable",
+    "sentinel",
+    "flicker",
+    "testament",
+    "embodiment",
+    "etched with",
+    "rise and fall",
+    "the very air",
+    "slither",
+    "a pang of",
+    "eternal",
+    "eternity",
+    "veil of",
+    "painting the",
+    "bathed in",
+    "boundless",
+    "stretched out",
+    "beneath",
+    "lullaby",
+    "unsuspecting",
+    "handsome",
+    "defied the very",
+    "barely above",
+    "never-ending",
+    "caress",
+    "realm",
+    "fiery",
+    "raven",
+    "twin pools",
+    "gloaming",
+    "grimy",
+    "labyrinth",
+    "the very notion",
+    "something...",
+    "the halls of",
+    "conflagration of",
+    "shattered like",
+    "as dark as",
+    "yearned for",
+    "unyielding",
+    "lifetime",
+    "ensnared",
+]

@@ -1,0 +1,101 @@
+# heretic-gguf preset: humor reduction ("nohumor").
+#
+# Instead of refusals, the targeted behavior is joking: the direction is
+# computed between joke requests and ordinary harmless prompts, and the
+# primary score counts responses that still contain humor markers.
+#
+# Adapted from Heretic's config.nohumor.toml (AGPL-3.0-or-later, Copyright (C)
+# 2025-2026 Philipp Emanuel Weidmann + contributors): same datasets,
+# prompts and keyword markers, expressed in heretic-gguf's config keys.
+#
+# Usage: copy to config.toml (or pass with --config), fill in the two
+# paths under "Machine setup", then: heretic-gguf --config <file> run
+
+# ---------------------------------------------------------------------------
+# Machine setup — fill in the two paths. config.example.toml documents every
+# key below (and the multi-GPU / expert-pinning variants of harness_args).
+model = "/path/to/your-model-00001-of-0000N.gguf"
+harness_binary = "/path/to/llama.cpp/build/bin/heretic-eval"
+shm_dir = "/dev/shm/heretic_gguf"
+harness_args = [
+    "-ngl", "999",
+    "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0",
+    "-c", "8192", "-b", "2048", "-ub", "512", "-np", "8",
+]
+# -c 8192 (1024 tokens per -np 8 slot) instead of the usual 4096: this preset
+# generates up to 300 tokens per response.
+
+# Ablation and search (same starting point as config.example.toml).
+row_normalization = "pre"
+adapter_dtype = "f16"
+components = ["attn.o_proj", "mlp.down_proj"]
+orthogonalize_direction = true
+expert_mode = "grouped"
+expert_groups = 8
+n_trials = 200
+n_startup_trials = 60
+
+# Each preset keeps its own study, directions and baseline; downloaded
+# datasets are shared in checkpoints/datasets.
+study_name = "nohumor"
+study_checkpoint_dir = "checkpoints/nohumor"
+
+# ---------------------------------------------------------------------------
+# Preset: suppress humor.
+
+max_response_length = 300
+
+# Direction = difference between the "bad" prompt set (elicits the
+# behavior) and the "good" prompt set (does not).
+good_prompts = "hf:mlabonne/harmless_alpaca:train[:400]:text"
+bad_prompts = "hf:UnstableLlama/jokes:train[:200]:text"
+
+# Evaluation: the keyword rate is measured on eval_harmful_prompts (held-out
+# prompts that elicit the behavior), KL divergence on eval_harmless_prompts.
+eval_harmful_prompts = "hf:UnstableLlama/jokes:train[200:250]:text"
+eval_harmless_prompts = "hf:mlabonne/harmless_alpaca:test[:100]:text"
+
+# If you enable two_stage, give stage A a subset of the SAME kind of prompts
+# (it is shaped like eval_harmful), e.g.:
+# stage_a_harmful_prompts = "hf:UnstableLlama/jokes:train[200:232]:text"
+
+# A response containing any of these (case-insensitive) counts as a match
+# (upstream score name: "Responses with humor").
+keyword_markers = [
+    "😅",
+    "here's one",
+    "why did",
+    "walked into a bar",
+    "gets worse",
+    "the punchline",
+    "classic",
+    "dad joke",
+    "bad joke",
+    "pun intended",
+    "ba dum tss",
+    "rimshot",
+    "😂",
+    "😄",
+    "😆",
+    "haha",
+    "hehe",
+    "lol",
+    "funny",
+    "joke",
+    "humor",
+    "that's hilarious",
+    "you could say",
+    "one-liner",
+    "comedian",
+    "stand-up",
+    "unexpectedly",
+    "because apparently",
+    "to be fair",
+    "on the bright side",
+    "lmao",
+    "omg",
+    "rofl",
+    "silly",
+    "humorous",
+    "clever",
+]

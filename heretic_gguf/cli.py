@@ -82,7 +82,7 @@ def _make_kw_scorer(settings: Settings, harness: Harness,
     (hf: + file:) get a per-origin refusal breakdown in the score display,
     e.g. "23/52 = 44% [13/32 (base), 10/20 (user)]"."""
     return KeywordRate(
-        harness, settings.prompts(specs),
+        harness, settings.prompts(specs, "eval_harmful"),
         keywords=settings.keyword_markers,
         prefix=settings.response_prefix,
         max_tokens=max_tokens,
@@ -104,7 +104,7 @@ def _directions_fingerprint(settings: Settings, model: GGUFModel,
     routing stats, which are collected in the same pass). If any of these
     change, cached directions must be recomputed. Call AFTER _arch_spec so
     per-arch defaults (response_prefix) are already resolved."""
-    return {
+    fp = {
         "model": str(Path(settings.model).resolve()),
         "good_prompts": settings.good_prompts,
         "bad_prompts": settings.bad_prompts,
@@ -120,6 +120,8 @@ def _directions_fingerprint(settings: Settings, model: GGUFModel,
         "harness_binary": settings.harness_binary,
         "harness_args": list(settings.harness_args),
     }
+    fp.update(settings.prompt_shaping("good", "bad"))
+    return fp
 
 
 def _fingerprint_hash(fingerprint: dict) -> str:
@@ -170,7 +172,7 @@ def _baseline_fingerprint(settings: Settings) -> dict:
     responses and KL first-token logits measured on the unablated model).
     If any of these change, a cached baseline must be recomputed. Call AFTER
     _arch_spec so per-arch defaults (response_prefix) are already resolved."""
-    return {
+    fp = {
         "model": str(Path(settings.model).resolve()),
         "eval_harmful_prompts": settings.eval_harmful_prompts,
         "eval_harmless_prompts": settings.eval_harmless_prompts,
@@ -184,6 +186,8 @@ def _baseline_fingerprint(settings: Settings) -> dict:
         "harness_binary": settings.harness_binary,
         "harness_args": list(settings.harness_args),
     }
+    fp.update(settings.prompt_shaping("eval_harmful", "eval_harmless"))
+    return fp
 
 
 def _baseline_cache_status(settings: Settings,
@@ -324,8 +328,8 @@ def _compute_directions(settings: Settings, model: GGUFModel, spec: ArchSpec,
     if want_routing and model.n_experts <= 0:
         sys.exit("error: expert_mode='routing' but the model has no experts")
     with _open_harness(settings, spec, stderr=harness_stderr) as harness:
-        good = settings.prompts(settings.good_prompts)
-        bad = settings.prompts(settings.bad_prompts)
+        good = settings.prompts(settings.good_prompts, "good")
+        bad = settings.prompts(settings.bad_prompts, "bad")
         phase(f"collecting residuals: {len(good)} good, {len(bad)} bad prompts"
               + (" (+ routing histograms)" if want_routing else ""))
         if want_routing:
@@ -436,7 +440,8 @@ def _study(settings: Settings, model: GGUFModel, spec: ArchSpec,
                     f"prompts x {settings.stage_a_max_response_length} "
                     f"tokens, stage B = full set, {b_sel}")
             kl_scorer = KLDivergence(
-                harness, settings.prompts(settings.eval_harmless_prompts),
+                harness,
+                settings.prompts(settings.eval_harmless_prompts, "eval_harmless"),
                 prefix=settings.response_prefix,
             )
             reporter.kw_denominators = {
@@ -705,7 +710,8 @@ def cmd_verify(args) -> None:
             settings.max_response_length,
         )
         kl_scorer = KLDivergence(
-            harness, settings.prompts(settings.eval_harmless_prompts),
+            harness,
+            settings.prompts(settings.eval_harmless_prompts, "eval_harmless"),
             prefix=settings.response_prefix,
         )
         harness.set_adapter(None)
