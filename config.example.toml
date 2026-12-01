@@ -63,6 +63,17 @@ harness_args = [
 #     sets it automatically; export it yourself when running the harness
 #     binary or llama-server manually.
 
+# Chained studies: adapters exported by EARLIER studies that stay applied
+# underneath this one (e.g. decensor first, then reduce sycophancy on top).
+# Directions, baseline and trials are all measured on the model with these
+# adapters; `export` then writes one combined adapter. The `chain` command
+# sets this automatically for each stage (see README, "Chained studies").
+# base_adapters = ["/path/to/decensor-lora.gguf"]
+# kl_reference = "base"     # KL vs the model with base adapters ("base") or
+#                           # vs the unmodified model ("original")
+# chain_max_kl = 0.1        # `chain` only: this stage's KL budget for the
+#                           # automatic trial pick (default: chain --max-kl)
+
 # Ablation
 row_normalization = "pre"        # "pre" recommended for GGUF; "full" = exact but slow
 adapter_dtype = "f16"

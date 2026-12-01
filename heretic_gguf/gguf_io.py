@@ -154,8 +154,8 @@ class GGUFModel:
     @staticmethod
     def write_adapter(path: str | Path, arch: str, rank: int,
                       tensors: dict[str, np.ndarray],
-                      metadata: dict[str, str | int | float | None] | None = None
-                      ) -> None:
+                      metadata: dict[str, str | int | float | None] | None = None,
+                      alpha: float | None = None) -> None:
         """Write a llama.cpp-compatible LoRA adapter GGUF.
 
         `tensors` maps adapter tensor names ("<model tensor>.lora_a"/".lora_b")
@@ -163,7 +163,10 @@ class GGUFModel:
           2-D: lora_a (rank, in), lora_b (out, rank)
           3-D: lora_a (n_experts, rank, in), lora_b (n_experts, out, rank)
         llama.cpp applies scale = alpha / rank, so alpha = rank means the
-        adapter applies at exactly strength 1.
+        adapter applies at exactly strength 1. `alpha` overrides that: pass
+        0 for adapters whose tensors have DIFFERENT ranks (combined chained
+        adapters) — llama.cpp then applies every tensor at scale 1
+        regardless of its rank.
 
         `metadata` (optional) is embedded as `adapter.heretic.<key>` KV pairs
         (str/int/float values; None values are skipped). llama.cpp ignores
@@ -173,7 +176,8 @@ class GGUFModel:
         writer = GGUFWriter(str(path), arch=arch)
         writer.add_key_value("general.type", "adapter", gguf.GGUFValueType.STRING)
         writer.add_key_value("adapter.type", "lora", gguf.GGUFValueType.STRING)
-        writer.add_float32("adapter.lora.alpha", float(rank))
+        writer.add_float32("adapter.lora.alpha",
+                           float(rank) if alpha is None else float(alpha))
         for key, value in (metadata or {}).items():
             if value is None:
                 continue
@@ -289,8 +293,72 @@ def adapter_tensor_names(model_tensor: str):
 
 
 def _materialize(delta) -> np.ndarray:
-    """Merged-export deltas are stored either as a full (out, in) array or as
-    rank-1 factors (B, A) with B (out,), A (in,) — expand the latter."""
+    """Merged-export deltas are stored as a full (out, in) array, as low-rank
+    factors (B, A) — rank 1 with B (out,), A (in,), or rank r with
+    B (out, r), A (r, in) — or as a LIST of those to be summed (chained
+    studies: base adapters + this study's delta). Expand to (out, in) f32."""
+    if isinstance(delta, list):
+        total = _materialize(delta[0]).astype(np.float32, copy=True)
+        for d in delta[1:]:
+            total += _materialize(d)
+        return total
     if isinstance(delta, tuple):
-        return np.outer(delta[0], delta[1])
+        B, A = delta
+        if B.ndim == 1:
+            return np.outer(B, A)
+        return B.astype(np.float32) @ A.astype(np.float32)
     return delta
+
+
+@dataclass
+class BaseAdapter:
+    """A LoRA adapter GGUF read back from disk: an earlier stage of a chained
+    study, applied underneath the current one.
+
+    `tensors` maps MODEL tensor names to (A, B, scale) in the layout
+    write_adapter uses — 2-D: A (rank, in), B (out, rank); expert tensors:
+    A (n_experts, rank, in), B (n_experts, out, rank) — with `scale` the
+    strength llama.cpp applies them at (alpha / rank, or 1 when alpha = 0)."""
+    path: str
+    tensors: dict[str, tuple[np.ndarray, np.ndarray, float]]
+
+    @staticmethod
+    def read(path: str | Path) -> "BaseAdapter":
+        reader = GGUFReader(str(path))
+        field = reader.fields.get("adapter.lora.alpha")
+        alpha = float(field.parts[-1][0]) if field is not None else 0.0
+        parts: dict[str, dict[str, np.ndarray]] = {}
+        for t in reader.tensors:
+            for suffix in (".lora_a", ".lora_b"):
+                if t.name.endswith(suffix):
+                    parts.setdefault(t.name[: -len(suffix)], {})[suffix] = t.data
+        tensors = {}
+        for name, ab in parts.items():
+            if set(ab) != {".lora_a", ".lora_b"}:
+                raise ValueError(f"{path}: {name} lacks a lora_a/lora_b pair")
+            A, B = ab[".lora_a"], ab[".lora_b"]
+            rank = A.shape[-2]
+            if B.shape[-1] != rank or A.ndim != B.ndim or A.ndim not in (2, 3):
+                raise ValueError(
+                    f"{path}: {name} has inconsistent LoRA shapes "
+                    f"{A.shape} / {B.shape}")
+            tensors[name] = (A, B, alpha / rank if alpha else 1.0)
+        if not tensors:
+            raise ValueError(f"{path}: no LoRA tensors found (not an adapter?)")
+        return BaseAdapter(str(path), tensors)
+
+    def delta(self, name: str, expert: int | None = None):
+        """(B, A) f32 factors with the scale folded into B for one model
+        tensor (one expert slice of a 3-D tensor), or None if this adapter
+        does not touch it. delta = B @ A, B (out, rank), A (rank, in)."""
+        entry = self.tensors.get(name)
+        if entry is None:
+            return None
+        A, B, scale = entry
+        if A.ndim == 3:
+            if expert is None:
+                raise ValueError(f"{name}: expert index required")
+            A, B = A[expert], B[expert]
+        # Copies: the reader's arrays are read-only views of the mmap.
+        return (np.asarray(B, dtype=np.float32) * np.float32(scale),
+                np.array(A, dtype=np.float32))

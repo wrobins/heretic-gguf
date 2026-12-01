@@ -37,6 +37,7 @@ import torch.linalg as LA
 
 from .archs import ArchSpec, get_arch_spec
 from .gguf_io import (
+    BaseAdapter,
     GGUFModel,
     adapter_tensor_names,
 )
@@ -78,9 +79,17 @@ class Ablater:
                                        # ≈ 40 MB/expert; keep small — the harness
                                        # occupies most VRAM during optimize)
         seed: int = 42,
+        base_adapters: list[BaseAdapter] | None = None,
     ):
         assert row_normalization in ("none", "pre", "full")
         self.model = model
+        # Chained studies: adapters of earlier stages. Every weight this
+        # class reads is the EFFECTIVE weight W' = W + sum_k B_k A_k (see
+        # _dequant_tensor), so projections, row norms and the "full" path
+        # are all computed against the already-ablated model — the same
+        # result as running this study on a merged GGUF of the earlier
+        # stages, without ever writing one.
+        self.base_adapters = list(base_adapters or [])
         self.spec: ArchSpec = get_arch_spec(model.arch, model)
         self.directions = directions.to(torch.float32)
         self.row_normalization = row_normalization
@@ -116,6 +125,30 @@ class Ablater:
 
     # ------------------------------------------------------ low-level access
     def _dequant_tensor(self, name: str, e0: int, e1: int) -> torch.Tensor:
+        """Effective weight of expert slice [e0, e1) (or the whole 2-D tensor
+        when e1 is None) as (rows, in) float32 on self.device, where rows =
+        (e1-e0)*out for expert tensors: the dequantized GGUF tensor plus the
+        deltas of any base adapters (chained studies)."""
+        W = self._dequant_gguf(name, e0, e1)
+        for adapter in self.base_adapters:
+            if name not in adapter.tensors:
+                continue
+            ref = self.model.info(name)
+            if not ref.n_experts:
+                B, A = adapter.delta(name)
+                W = W + (torch.from_numpy(B).to(self.device)
+                         @ torch.from_numpy(A).to(self.device))
+                continue
+            # Out of place: W may alias the read-only mmap of the GGUF.
+            parts = []
+            for e in range(e0, e1):
+                B, A = adapter.delta(name, e)
+                parts.append(torch.from_numpy(B).to(self.device)
+                             @ torch.from_numpy(A).to(self.device))
+            W = W + torch.cat(parts, dim=0)
+        return W
+
+    def _dequant_gguf(self, name: str, e0: int, e1: int) -> torch.Tensor:
         """Dequant expert slice [e0, e1) (or whole 2-D tensor when e1 is None)
         to (rows, in) float32 on self.device, where rows = (e1-e0)*out for
         expert tensors. Uses the fast torch path for MXFP4/Q8_0."""

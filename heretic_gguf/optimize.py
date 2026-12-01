@@ -100,6 +100,8 @@ def study_meta(settings: Settings,
             "row_normalization": settings.row_normalization,
             "components": list(settings.components),
             "expert_mode": settings.expert_mode,
+            "base_adapters": settings.base_adapter_ids(),
+            "kl_reference": settings.kl_reference,
             "max_response_length": settings.max_response_length,
             "eval_harmful_prompts": settings.eval_harmful_prompts,
             "eval_harmless_prompts": settings.eval_harmless_prompts,
@@ -292,7 +294,24 @@ class Optimizer:
             ),
             directions=["minimize", "minimize"],
         )
-        for key, value in study_meta(self.settings, self.baseline_scores).items():
+        meta = study_meta(self.settings, self.baseline_scores)
+        # Resume guard (chained studies): trials measured on top of one set
+        # of base adapters are meaningless on top of another, so a study
+        # never resumes across a change of its base adapters.
+        if study.trials:
+            old = study.user_attrs.get("config", {}).get("base_adapters", [])
+            new = meta["config"]["base_adapters"]
+            if old != new:
+                raise RuntimeError(
+                    f"study {self.settings.study_name!r} in "
+                    f"{self.settings.study_checkpoint_dir} has "
+                    f"{len(study.trials)} trials measured on different "
+                    f"base_adapters ({[a['path'] for a in old] or 'none'}) "
+                    f"than the current config "
+                    f"({[a['path'] for a in new] or 'none'}; contents are "
+                    f"compared, not just paths). Use a new study_name or "
+                    f"study_checkpoint_dir, or delete the old study.")
+        for key, value in meta.items():
             study.set_user_attr(key, value)
         self.trial_index = len(study.trials)
         if not study.trials and self.settings.seed_top_k > 0:

@@ -34,7 +34,8 @@ def read_routing_counts(path: str | Path) -> np.ndarray:
 class Harness:
     def __init__(self, binary: str, model_args: list[str], shm_dir: str = "/dev/shm/heretic_gguf",
                  stderr=None, env_extra: dict[str, str] | None = None,
-                 cmd_timeout: float = 1800.0):
+                 cmd_timeout: float = 1800.0,
+                 base_adapters: list[str] | None = None):
         self.shm_dir = Path(shm_dir)
         self.shm_dir.mkdir(parents=True, exist_ok=True)
         self.cmd_timeout = cmd_timeout
@@ -73,6 +74,14 @@ class Harness:
                 self.proc.wait(timeout=10)
             except Exception:
                 self.proc.kill()
+            raise
+        # Base adapters (earlier stages of a chained study) stay applied
+        # underneath every trial adapter for the life of the process.
+        try:
+            for path in base_adapters or []:
+                self._cmd(f"BASE_ADAPTER {path}")
+        except Exception:
+            self.close()
             raise
 
     # ------------------------------------------------------------------ io
@@ -124,6 +133,11 @@ class Harness:
     # ------------------------------------------------------------- commands
     def set_adapter(self, path: str | None) -> None:
         self._cmd(f"ADAPTER {path if path else 'NONE'}")
+
+    def set_base_enabled(self, enabled: bool) -> None:
+        """Apply (default) or suspend the base adapters; suspended, the
+        harness runs the original model (plus any trial adapter)."""
+        self._cmd(f"BASE {'ON' if enabled else 'OFF'}")
 
     def _write_job(self, kind: str, prompts: list[dict], prefix: str,
                    out_path: Path, extra: dict | None = None) -> Path:

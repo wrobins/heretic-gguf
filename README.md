@@ -192,6 +192,47 @@ The non-refusal presets work by swapping the prompt sets and the
 (`<set>` = `good`, `bad`, `eval_harmful`, `eval_harmless`). Each preset uses
 its own `study_checkpoint_dir`, so their studies never mix.
 
+### Chained studies: several ablations in one model
+
+Presets can be stacked — e.g. decensor first, then reduce sycophancy on top
+of the decensored model. A later stage is a normal study whose config lists
+the earlier stages' exported adapters as `base_adapters`: its directions,
+baseline and trials are all measured on the model *with* those adapters, and
+its ablation is computed against the already-ablated weights (as if the
+earlier stages had been merged into the GGUF — without writing one).
+
+One command runs a whole chain:
+
+```bash
+heretic-gguf chain config.decensor.toml config.nosyco.toml \
+    --model /path/to/model.gguf \
+    --harness-binary /path/to/llama.cpp/build/bin/heretic-eval \
+    --out-dir chain/ --max-kl 0.1
+```
+
+Each config is one stage (a full `run`), in order. After a stage finishes,
+its lowest-keyword-rate trial with KL ≤ `--max-kl` (or the stage's
+`chain_max_kl`) is exported to `chain/NN-<study_name>.gguf` and becomes the
+next stage's base adapter. If no trial fits the budget, the lowest-KL trial
+is used and a warning is printed. Every stage file is **cumulative**: load
+only the last one (`--lora chain/02-nosyco.gguf`).
+
+- Re-running the same command resumes: finished studies are not repeated.
+- To pick trials yourself, run the stages by hand: `run` + `export` stage 1,
+  put its adapter in stage 2's `base_adapters`, `run` + `export` stage 2.
+  In a chained study `export` writes the combined adapter by default
+  (`--stage-only` for just that stage's part); `--mode merged` merges the
+  base adapters too.
+- A study never resumes on different base adapters (their contents are
+  compared): picking another stage-1 trial means a new `study_name` for
+  stage 2.
+- KL is measured against the model with the base adapters by default (the
+  stage's own cost); `kl_reference = "original"` measures the whole chain's
+  drift from the unmodified model instead.
+- Stages interact: a later stage can shift an earlier stage's keyword rate,
+  and nothing re-measures earlier objectives. Order matters; check the final
+  adapter on the behaviors you care about.
+
 ### Dataset caching
 
 `hf:` dataset specs are downloaded once and cached as jsonl (one file per

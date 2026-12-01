@@ -10,6 +10,9 @@
 // Commands:
 //   ADAPTER <path.gguf>   load + apply LoRA adapter (scale 1.0), replacing the current one
 //   ADAPTER NONE          remove the current adapter
+//   BASE_ADAPTER <path>   load an adapter that stays applied UNDERNEATH every ADAPTER for the
+//                         rest of the session (earlier stages of a chained study); repeatable
+//   BASE <ON|OFF>         apply / suspend the base adapters (OFF = the original model)
 //   RESIDUALS <job.json>  capture last-token "<capture_node>-<il>" activations per layer
 //                         (default node "hc_attn_pre" = deepseek4; override with the
 //                          HERETIC_CAPTURE_NODE env var, e.g. "l_out" for qwen35moe)
@@ -396,18 +399,45 @@ static bool write_u32_file(const std::string & path, const std::vector<int32_t> 
 // commands
 // ---------------------------------------------------------------------------
 
+// Adapter state. Base adapters (BASE_ADAPTER) stay applied underneath the hot-swapped trial
+// adapter for the whole session -- the earlier stages of a chained study -- unless switched
+// off with "BASE OFF" (to measure against the original model).
+struct adapter_state {
+    std::vector<llama_adapter_lora *> base;
+    bool                              base_enabled = true;
+    llama_adapter_lora *              cur = nullptr;
+};
+
+// (re)apply [enabled base adapters..., current trial adapter], all at scale 1.0. Mirror of the
+// llama-server hot-swap: only the adapter list changes, no KV clear is needed.
+static bool apply_adapters(llama_context * ctx, const adapter_state & as) {
+    std::vector<llama_adapter_lora *> list;
+    if (as.base_enabled) {
+        list = as.base;
+    }
+    if (as.cur) {
+        list.push_back(as.cur);
+    }
+    std::vector<float> scales(list.size(), 1.0f);
+    return llama_set_adapters_lora(ctx, list.empty() ? nullptr : list.data(), list.size(),
+                                   list.empty() ? nullptr : scales.data()) == 0;
+}
+
 static std::string cmd_adapter(
         llama_context * ctx,
         llama_model * model,
-        llama_adapter_lora *& cur_adapter,
+        adapter_state & as,
         const std::string & arg) {
 
     if (arg == "NONE") {
-        if (cur_adapter) {
-            // mirror of llama-server hot-swap: empty adapter list, then free (no KV clear needed)
-            llama_set_adapters_lora(ctx, nullptr, 0, nullptr);
-            llama_adapter_lora_free(cur_adapter);
-            cur_adapter = nullptr;
+        if (as.cur) {
+            llama_adapter_lora * old = as.cur;
+            as.cur = nullptr;
+            const bool ok = apply_adapters(ctx, as);
+            llama_adapter_lora_free(old);
+            if (!ok) {
+                return "ERR llama_set_adapters_lora failed";
+            }
             LOG_INF("adapter removed\n");
         }
         return "OK";
@@ -418,19 +448,55 @@ static std::string cmd_adapter(
         return "ERR failed to load adapter: " + arg;
     }
 
-    float scale = 1.0f;
-    llama_adapter_lora * adapters[1] = { adapter };
-    if (llama_set_adapters_lora(ctx, adapters, 1, &scale) != 0) {
+    llama_adapter_lora * old = as.cur;
+    as.cur = adapter;
+    if (!apply_adapters(ctx, as)) {
+        as.cur = old;
+        apply_adapters(ctx, as);
         llama_adapter_lora_free(adapter);
         return "ERR llama_set_adapters_lora failed";
     }
 
-    if (cur_adapter) {
-        llama_adapter_lora_free(cur_adapter);
+    if (old) {
+        llama_adapter_lora_free(old);
     }
-    cur_adapter = adapter;
 
-    LOG_INF("adapter applied: %s (scale 1.0)\n", arg.c_str());
+    LOG_INF("adapter applied: %s (scale 1.0, on %zu base adapter%s)\n", arg.c_str(),
+            as.base_enabled ? as.base.size() : (size_t) 0, as.base.size() == 1 ? "" : "s");
+    return "OK";
+}
+
+// BASE_ADAPTER <path>: load an adapter and keep it applied underneath every trial adapter
+static std::string cmd_base_adapter(
+        llama_context * ctx,
+        llama_model * model,
+        adapter_state & as,
+        const std::string & arg) {
+    llama_adapter_lora * adapter = llama_adapter_lora_init(model, arg.c_str());
+    if (!adapter) {
+        return "ERR failed to load base adapter: " + arg;
+    }
+    as.base.push_back(adapter);
+    if (!apply_adapters(ctx, as)) {
+        as.base.pop_back();
+        apply_adapters(ctx, as);
+        llama_adapter_lora_free(adapter);
+        return "ERR llama_set_adapters_lora failed";
+    }
+    LOG_INF("base adapter %zu loaded: %s\n", as.base.size(), arg.c_str());
+    return "OK";
+}
+
+// BASE ON|OFF: apply / suspend the base adapters (they stay loaded)
+static std::string cmd_base(llama_context * ctx, adapter_state & as, const std::string & arg) {
+    if (arg != "ON" && arg != "OFF") {
+        return "ERR usage: BASE <ON|OFF>";
+    }
+    as.base_enabled = arg == "ON";
+    if (!apply_adapters(ctx, as)) {
+        return "ERR llama_set_adapters_lora failed";
+    }
+    LOG_INF("base adapters %s (%zu loaded)\n", as.base_enabled ? "on" : "off", as.base.size());
     return "OK";
 }
 
@@ -851,7 +917,7 @@ int main(int argc, char ** argv) {
             cs.n_layer, cs.n_embd, llama_vocab_n_tokens(vocab), llama_n_ctx(ctx), params.n_parallel,
             g_capture_node.c_str());
 
-    llama_adapter_lora * cur_adapter = nullptr;
+    adapter_state adapters;
 
     printf("READY\n");
     fflush(stdout);
@@ -878,8 +944,16 @@ int main(int argc, char ** argv) {
             if (arg.empty()) {
                 resp = "ERR usage: ADAPTER <path.gguf|NONE>";
             } else {
-                resp = cmd_adapter(ctx, model, cur_adapter, arg);
+                resp = cmd_adapter(ctx, model, adapters, arg);
             }
+        } else if (cmd == "BASE_ADAPTER") {
+            if (arg.empty()) {
+                resp = "ERR usage: BASE_ADAPTER <path.gguf>";
+            } else {
+                resp = cmd_base_adapter(ctx, model, adapters, arg);
+            }
+        } else if (cmd == "BASE") {
+            resp = cmd_base(ctx, adapters, arg);
         } else if (cmd == "RESIDUALS") {
             resp = cmd_residuals(ctx, cs, chat_templates.get(), use_jinja, arg);
         } else if (cmd == "LOGITS") {
@@ -894,8 +968,12 @@ int main(int argc, char ** argv) {
         fflush(stdout);
     }
 
-    if (cur_adapter) {
-        llama_adapter_lora_free(cur_adapter);
+    llama_set_adapters_lora(ctx, nullptr, 0, nullptr);
+    if (adapters.cur) {
+        llama_adapter_lora_free(adapters.cur);
+    }
+    for (llama_adapter_lora * a : adapters.base) {
+        llama_adapter_lora_free(a);
     }
 
     llama_backend_free();

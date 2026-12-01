@@ -21,7 +21,7 @@ from .archs import COMPONENT_ATTN_OUT, COMPONENT_MLP_DOWN, ArchSpec, get_arch_sp
 from . import config
 from .config import Settings
 from .directions import compute_directions, winsorize
-from .gguf_io import GGUFModel
+from .gguf_io import BaseAdapter, GGUFModel
 from .harness import Harness, read_routing_counts
 from .optimize import Optimizer, pareto_trials, stage_b_scores, trial_summary
 from .scorers import DEFAULT_KEYWORDS, KLDivergence, KeywordRate, Score
@@ -59,7 +59,87 @@ def _open_harness(settings: Settings, spec: ArchSpec, stderr=None) -> Harness:
     # serves every registered arch (no rebuild per arch).
     capture_node = settings.capture_node or spec.capture_node
     return Harness(settings.harness_binary, args, shm_dir=settings.shm_dir,
-                   stderr=stderr, env_extra={"HERETIC_CAPTURE_NODE": capture_node})
+                   stderr=stderr, env_extra={"HERETIC_CAPTURE_NODE": capture_node},
+                   base_adapters=[str(Path(p).resolve())
+                                  for p in settings.base_adapters])
+
+
+def _base_adapters(settings: Settings) -> list[BaseAdapter]:
+    """Read the configured base adapters (chained studies)."""
+    out = []
+    for p in settings.base_adapters:
+        if not Path(p).exists():
+            sys.exit(f"error: base adapter not found: {p}")
+        try:
+            out.append(BaseAdapter.read(p))
+        except ValueError as e:
+            sys.exit(f"error: {e}")
+    return out
+
+
+def _combine_adapters(bases: list[BaseAdapter], tensors: dict,
+                      dtype) -> dict:
+    """One adapter equal to the base adapters plus this study's adapter
+    tensors (all at strength 1): per model tensor the LoRA factors are
+    concatenated along the rank axis, with each base adapter's scale folded
+    into its B. Ranks then differ between tensors, so the result must be
+    written with alpha = 0 (see GGUFModel.write_adapter)."""
+    parts: dict[str, list[tuple[np.ndarray, np.ndarray]]] = {}
+    for base in bases:
+        for name, (A, B, scale) in base.tensors.items():
+            parts.setdefault(name, []).append(
+                (np.asarray(A, dtype=np.float32),
+                 np.asarray(B, dtype=np.float32) * np.float32(scale)))
+    for key in tensors:
+        if key.endswith(".lora_a"):
+            name = key[: -len(".lora_a")]
+            parts.setdefault(name, []).append(
+                (tensors[key].astype(np.float32),
+                 tensors[f"{name}.lora_b"].astype(np.float32)))
+    out = {}
+    for name, ab in parts.items():
+        out[f"{name}.lora_a"] = np.concatenate(
+            [a for a, _ in ab], axis=-2).astype(dtype)
+        out[f"{name}.lora_b"] = np.concatenate(
+            [b for _, b in ab], axis=-1).astype(dtype)
+    return out
+
+
+def _fold_base_deltas(bases: list[BaseAdapter], model: GGUFModel,
+                      deltas: dict) -> dict:
+    """Merged export of a chained study: add the base adapters' deltas to
+    this study's (see gguf_io._materialize — a list entry is summed)."""
+    for base in bases:
+        for name in base.tensors:
+            ref = model.info(name)
+            per_expert = deltas.setdefault(name, {})
+            for e in (range(ref.n_experts) if ref.n_experts else [None]):
+                entry = per_expert.get(e)
+                stack = (entry if isinstance(entry, list)
+                         else [] if entry is None else [entry])
+                per_expert[e] = stack + [base.delta(name, e)]
+    return deltas
+
+
+def _init_kl_baseline(settings: Settings, harness: Harness,
+                      kl_scorer: KLDivergence, log=print):
+    """Measure the KL baseline logits (no trial adapter applied). With base
+    adapters and kl_reference = "original" the reference is the unmodified
+    model: the base adapters are suspended for the measurement and their own
+    KL cost — the chain's starting point — is logged."""
+    original = bool(settings.base_adapters) \
+        and settings.kl_reference == "original"
+    if original:
+        harness.set_base_enabled(False)
+    try:
+        kl_logits = kl_scorer.init_baseline()
+    finally:
+        if original:
+            harness.set_base_enabled(True)
+    if original:
+        log(f"KL of the base adapters alone vs the original model: "
+            f"{kl_scorer.get_score().display} (this study's starting point)")
+    return kl_logits
 
 
 def _make_ablater(settings: Settings, model: GGUFModel,
@@ -73,6 +153,7 @@ def _make_ablater(settings: Settings, model: GGUFModel,
         device=settings.ablate_device,
         expert_chunk=settings.expert_chunk,
         seed=settings.seed,
+        base_adapters=_base_adapters(settings),
     )
 
 
@@ -121,6 +202,8 @@ def _directions_fingerprint(settings: Settings, model: GGUFModel,
         "harness_args": list(settings.harness_args),
     }
     fp.update(settings.prompt_shaping("good", "bad"))
+    if settings.base_adapters:
+        fp["base_adapters"] = settings.base_adapter_ids()
     return fp
 
 
@@ -187,6 +270,9 @@ def _baseline_fingerprint(settings: Settings) -> dict:
         "harness_args": list(settings.harness_args),
     }
     fp.update(settings.prompt_shaping("eval_harmful", "eval_harmless"))
+    if settings.base_adapters:
+        fp["base_adapters"] = settings.base_adapter_ids()
+        fp["kl_reference"] = settings.kl_reference
     return fp
 
 
@@ -298,6 +384,11 @@ def _adapter_metadata(settings: Settings, study, trial) -> dict:
         "expert_mode": settings.expert_mode,
         "components": ",".join(settings.components),
         "seed": settings.seed,
+        # Chained studies: the adapters this trial was optimized on top of
+        # (None = unchained; None values are not written).
+        "base_adapters": ",".join(
+            f"{Path(a['path']).name}@{a['sha256'][:12]}"
+            for a in settings.base_adapter_ids()) or None,
         "llama_cpp_commit": study.user_attrs.get("llama_cpp_commit")
                             or llama_cpp_commit(settings.harness_binary),
         "heretic_gguf_commit": study.user_attrs.get("heretic_gguf_commit")
@@ -324,6 +415,9 @@ def _compute_directions(settings: Settings, model: GGUFModel, spec: ArchSpec,
     log(f"model: {model.arch}, {model.n_layers} layers, "
         f"{model.n_experts} experts, d={model.n_embd} "
         f"(capture: {settings.capture_node or spec.capture_node}-<layer>)")
+    if settings.base_adapters:
+        log(f"chained study: on top of {len(settings.base_adapters)} base "
+            f"adapter(s): {', '.join(settings.base_adapters)}")
     want_routing = settings.expert_mode == "routing"
     if want_routing and model.n_experts <= 0:
         sys.exit("error: expert_mode='routing' but the model has no experts")
@@ -463,7 +557,8 @@ def _study(settings: Settings, model: GGUFModel, spec: ArchSpec,
             else:
                 reporter.log(f"baseline: measuring ({why})")
                 reporter.phase("measuring baseline (no adapter)...")
-                kl_logits = kl_scorer.init_baseline()
+                kl_logits = _init_kl_baseline(settings, harness, kl_scorer,
+                                              reporter.log)
                 baseline_kw = kw_scorer.get_score()
                 reporter.baseline(baseline_kw.display)
                 path = _write_baseline_cache(
@@ -559,6 +654,9 @@ def _sanity_check(settings: Settings) -> None:
             and not Path(settings.chat_template_file).exists():
         problems.append(
             f"chat_template_file not found: {settings.chat_template_file}")
+    for p in settings.base_adapters:
+        if not Path(p).exists():
+            problems.append(f"base adapter not found: {p}")
     for d, what in ((settings.shm_dir, "shm_dir"),
                     (settings.study_checkpoint_dir, "study_checkpoint_dir")):
         try:
@@ -598,20 +696,32 @@ def cmd_run(args) -> None:
     """One-command pipeline: sanity check -> directions (reused when the
     cached copy matches the current inputs) -> Optuna study, all under the
     same live dashboard `optimize` uses."""
+    settings = _load_settings(args)
+    study = _run_pipeline(settings, plain=args.plain,
+                          force_directions=args.force_directions)
+    print("\nPareto-optimal trials:")
+    for t in pareto_trials(study):
+        print("  " + trial_summary(t, study))
+    _print_next_steps(args, settings)
+
+
+def _run_pipeline(settings: Settings, plain: bool = False,
+                  force_directions: bool = False):
+    """sanity check -> directions (cached when fresh) -> study. Returns the
+    finished Optuna study. Shared by `run` and `chain`."""
     from .status import make_reporter
 
-    settings = _load_settings(args)
     _sanity_check(settings)
     model = _open_model(settings)
     spec = _arch_spec(settings, model)
 
-    with make_reporter(settings, plain=args.plain) as reporter:
+    with make_reporter(settings, plain=plain) as reporter:
         config.log = reporter.log  # keep dataset logs off the live display
         harness_log = _open_harness_log(settings, reporter)
         try:
             fingerprint = _directions_fingerprint(settings, model, spec)
             fresh, why = _directions_cache_status(settings, fingerprint)
-            if fresh and not args.force_directions:
+            if fresh and not force_directions:
                 reporter.log(f"directions: {_directions_path(settings)} is up "
                              f"to date — skipping "
                              f"(use --force-directions to recompute)")
@@ -633,11 +743,36 @@ def cmd_run(args) -> None:
         finally:
             if harness_log is not None:
                 harness_log.close()
+    return study
 
-    print("\nPareto-optimal trials:")
-    for t in pareto_trials(study):
-        print("  " + trial_summary(t, study))
-    _print_next_steps(args, settings)
+
+def _export_adapter(settings: Settings, model: GGUFModel, ablater: Ablater,
+                    study, trial, out: str | Path,
+                    stage_only: bool = False) -> bool:
+    """Write `trial` as a LoRA adapter GGUF. In a chained study (base_adapters
+    set) the file is the COMBINED adapter — base adapters + this trial — so
+    one --lora file reproduces the evaluated model; stage_only=True writes
+    just this study's part (to be stacked on the base adapters by hand).
+    Returns True when a combined adapter was written."""
+    direction_index, parameters, expert_scale = _trial_ablation_args(
+        settings, ablater, trial)
+    dtype = np.float16 if settings.adapter_dtype == "f16" else np.float32
+    rank = (settings.full_normalization_lora_rank
+            if settings.row_normalization == "full" else 1)
+    tensors = ablater.build_adapter(direction_index, parameters, expert_scale,
+                                    adapter_dtype=dtype)
+    bases = [] if stage_only else ablater.base_adapters
+    alpha = None
+    if bases:
+        tensors = _combine_adapters(bases, tensors, dtype)
+        alpha = 0.0  # mixed ranks: every tensor at scale 1
+    meta = _adapter_metadata(settings, study, trial)
+    if settings.base_adapters:
+        meta["chain_combined"] = int(bool(bases))
+    Path(out).parent.mkdir(parents=True, exist_ok=True)
+    GGUFModel.write_adapter(out, arch=model.arch, rank=rank, tensors=tensors,
+                            metadata=meta, alpha=alpha)
+    return bool(bases)
 
 
 def cmd_export(args) -> None:
@@ -650,31 +785,143 @@ def cmd_export(args) -> None:
     trial = _pick_trial(study, args.trial, args.pareto_index)
     print("exporting " + trial_summary(trial, study))
 
-    direction_index, parameters, expert_scale = _trial_ablation_args(
-        settings, ablater, trial)
-
     if settings.row_normalization != "full":
         print("precomputing per-layer projections...")
         ablater.precompute(progress=lambda m: print(f"  {m}"))
 
     if args.mode == "adapter":
-        dtype = np.float16 if settings.adapter_dtype == "f16" else np.float32
-        rank = (settings.full_normalization_lora_rank
-                if settings.row_normalization == "full" else 1)
-        tensors = ablater.build_adapter(direction_index, parameters, expert_scale,
-                                        adapter_dtype=dtype)
-        GGUFModel.write_adapter(
-            args.out, arch=model.arch, rank=rank, tensors=tensors,
-            metadata=_adapter_metadata(settings, study, trial),
-        )
+        combined = _export_adapter(settings, model, ablater, study, trial,
+                                   args.out, stage_only=args.stage_only)
         print(f"wrote adapter -> {args.out}")
+        if combined:
+            print(f"  combined adapter: includes the "
+                  f"{len(settings.base_adapters)} base adapter(s) — load it "
+                  f"ALONE, not together with them")
+        elif settings.base_adapters:
+            print("  stage-only adapter: load it TOGETHER with the base "
+                  "adapters (one --lora per file)")
         print(f"run with: llama-server -m <base.gguf> --lora {args.out} ...")
     else:
+        direction_index, parameters, expert_scale = _trial_ablation_args(
+            settings, ablater, trial)
         deltas = ablater.build_adapter(direction_index, parameters, expert_scale,
                                        merged=True)
+        if ablater.base_adapters and not args.stage_only:
+            deltas = _fold_base_deltas(ablater.base_adapters, model, deltas)
+            print(f"  merging the {len(ablater.base_adapters)} base "
+                  f"adapter(s) into the output as well")
         written = model.export_merged(args.out, deltas, requant=args.requant)
         for p in written:
             print(f"wrote {p}")
+
+
+def _pick_chain_trial(study, max_kl: float):
+    """Automatic trial choice for `chain`: the lowest keyword rate among
+    completed trials with KL <= max_kl (ties: lower KL). Full-set (stage B)
+    scores are used where a two-stage study measured them, and if any
+    stage-B-scored trial qualifies only those compete — stage A keyword
+    rates are optimistic. Returns (trial, kw, kl, qualified); when no trial
+    meets the KL budget the lowest-KL trial is returned with qualified =
+    False (the gentlest ablation found)."""
+    import optuna
+
+    sb = stage_b_scores(study)
+    rows = []
+    for t in study.trials:
+        if t.state != optuna.trial.TrialState.COMPLETE:
+            continue
+        if t.number in sb:
+            rows.append((sb[t.number]["keyword_rate"],
+                         sb[t.number]["kl_divergence"], t, True))
+        else:
+            rows.append((t.values[0], t.values[1], t, False))
+    if not rows:
+        sys.exit(f"error: study {study.study_name!r} has no completed trials")
+    ok = [r for r in rows if r[1] <= max_kl]
+    if any(r[3] for r in ok):
+        ok = [r for r in ok if r[3]]
+    if ok:
+        kw, kl, t, _ = min(ok, key=lambda r: (r[0], r[1]))
+        return t, kw, kl, True
+    kw, kl, t, _ = min(rows, key=lambda r: (r[1], r[0]))
+    return t, kw, kl, False
+
+
+def cmd_chain(args) -> None:
+    """Chained studies in one run: each config is a full study (`run`) on top
+    of the adapters chosen by the stages before it. After every stage the
+    best trial within the KL budget is exported as a combined adapter, which
+    becomes the next stage's base adapter."""
+    out_dir = Path(args.out_dir)
+    stages = []
+    seen: dict[tuple[str, str], str] = {}
+    for cfg in args.configs:
+        if not Path(cfg).exists():
+            sys.exit(f"error: config not found: {cfg}")
+        s = Settings.from_toml(cfg)
+        if args.model:
+            s.model = args.model
+        if args.harness_binary:
+            s.harness_binary = args.harness_binary
+        if args.refresh_datasets:
+            s.refresh_datasets = True
+        key = (str(Path(s.study_checkpoint_dir).resolve()), s.study_name)
+        if key in seen:
+            sys.exit(f"error: {cfg} and {seen[key]} share study "
+                     f"{s.study_name!r} in {s.study_checkpoint_dir} — every "
+                     f"stage needs its own study_name or study_checkpoint_dir")
+        seen[key] = cfg
+        stages.append((cfg, s))
+    for cfg, s in stages:  # fail on bad paths before stage 1 runs for hours
+        if not s.model or not Path(s.model).exists():
+            sys.exit(f"error: {cfg}: model not found: {s.model!r} "
+                     f"(set it in the config or pass --model)")
+        if not s.harness_binary or not Path(s.harness_binary).exists():
+            sys.exit(f"error: {cfg}: harness_binary not found: "
+                     f"{s.harness_binary!r} (set it in the config or pass "
+                     f"--harness-binary)")
+
+    summary = []
+    previous: Path | None = None
+    for i, (cfg, settings) in enumerate(stages, 1):
+        if previous is not None:
+            settings.base_adapters = list(settings.base_adapters) + [str(previous)]
+        max_kl = (settings.chain_max_kl if settings.chain_max_kl >= 0
+                  else args.max_kl)
+        print(f"\n##### chain stage {i}/{len(stages)}: {cfg} "
+              f"(study {settings.study_name!r}, "
+              f"{len(settings.base_adapters)} base adapter(s)) #####")
+        study = _run_pipeline(settings, plain=args.plain)
+
+        trial, kw, kl, qualified = _pick_chain_trial(study, max_kl)
+        if not qualified:
+            print(f"WARNING: stage {i}: no trial has KL <= {max_kl}; using "
+                  f"the lowest-KL trial instead (the gentlest ablation "
+                  f"found). Raise --max-kl / chain_max_kl or run more trials "
+                  f"if this stage should have more effect.")
+        print(f"stage {i} pick: " + trial_summary(trial, study))
+
+        model = _open_model(settings)
+        directions = torch.load(_directions_path(settings), weights_only=True)
+        ablater = _make_ablater(settings, model, directions)
+        if settings.row_normalization != "full":
+            ablater.precompute()
+        out = out_dir / f"{i:02d}-{settings.study_name}.gguf"
+        _export_adapter(settings, model, ablater, study, trial, out)
+        print(f"stage {i} adapter -> {out}")
+        summary.append((i, settings.study_name, trial.number, kw, kl,
+                        qualified, out))
+        previous = out
+
+    print("\nchain complete:")
+    for i, name, number, kw, kl, qualified, out in summary:
+        print(f"  {i}. {name}: trial #{number}, keyword rate {kw:.3f}, "
+              f"KL {kl:.4f}{'' if qualified else '  [over KL budget]'} "
+              f"-> {out}")
+    print(f"\nEach file is cumulative; the last one holds every stage:\n"
+          f"  llama-server -m {stages[-1][1].model} --lora {previous}")
+    print("Scores are each stage's own measurements at the time it ran: a "
+          "later stage can shift an earlier stage's keyword rate.")
 
 
 def cmd_verify(args) -> None:
@@ -716,7 +963,7 @@ def cmd_verify(args) -> None:
         )
         harness.set_adapter(None)
         print("measuring baseline (no adapter)...")
-        kl_scorer.init_baseline()
+        _init_kl_baseline(settings, harness, kl_scorer)
         baseline_kw = kw_scorer.get_score()
         print(f"baseline keyword rate: {baseline_kw.display}")
 
@@ -963,7 +1210,37 @@ def main() -> None:
                     help="adapter mode: output .gguf FILE; merged mode: "
                          "output DIRECTORY (shards are written inside it "
                          "keeping their split names)")
+    sp.add_argument("--stage-only", action="store_true",
+                    help="chained studies (base_adapters set): export only "
+                         "this study's own ablation instead of the combined "
+                         "result that includes the base adapters")
     sp.set_defaults(fn=cmd_export)
+
+    sp = sub.add_parser("chain", help="chained studies: run several configs "
+                        "in sequence, each on top of the adapters chosen by "
+                        "the stages before it (the global --config is not "
+                        "used)")
+    sp.add_argument("configs", nargs="+", metavar="CONFIG",
+                    help="one complete config per stage, in order (e.g. "
+                         "config.decensor.toml config.nosyco.toml)")
+    sp.add_argument("--out-dir", required=True,
+                    help="directory for the stage adapters "
+                         "(NN-<study_name>.gguf, each cumulative)")
+    sp.add_argument("--max-kl", type=float, default=0.1,
+                    help="KL budget for the automatic trial pick: each stage "
+                         "exports its lowest-keyword-rate trial with KL <= "
+                         "this (default 0.1; a stage's chain_max_kl config "
+                         "key overrides it)")
+    sp.add_argument("--model", help="model path for every stage "
+                                    "(overrides the configs)")
+    sp.add_argument("--harness-binary",
+                    help="heretic-eval binary for every stage (overrides "
+                         "the configs)")
+    sp.add_argument("--plain", action="store_true",
+                    help="line-based output instead of the live status "
+                         "screen")
+    refresh_flag(sp)
+    sp.set_defaults(fn=cmd_chain)
 
     sp = sub.add_parser("verify", help="rebuild a trial with row_normalization "
                         "'full' and compare scores (fidelity check of 'pre')")

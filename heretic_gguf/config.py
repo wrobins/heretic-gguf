@@ -25,6 +25,22 @@ def _dataset_cache_file(cache_dir: Path, spec: str) -> Path:
     return cache_dir / f"{name}-{digest}.jsonl"
 
 
+_sha256_cache: dict[tuple[str, int, int], str] = {}
+
+
+def _file_sha256(path: str | Path) -> str:
+    p = Path(path).resolve()
+    st = p.stat()
+    key = (str(p), st.st_size, st.st_mtime_ns)
+    if key not in _sha256_cache:
+        h = hashlib.sha256()
+        with open(p, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        _sha256_cache[key] = h.hexdigest()
+    return _sha256_cache[key]
+
+
 @dataclass
 class DatasetSpec:
     """'hf:<repo>:<split>:<column>' or 'file:<path>[:<slice>]'."""
@@ -144,6 +160,24 @@ class Settings:
     capture_node: str = ""                # override for the ArchSpec residual
                                           # capture node (HERETIC_CAPTURE_NODE)
 
+    # Chained studies: LoRA adapter GGUFs exported by EARLIER studies (e.g.
+    # a decensoring adapter) that stay applied underneath everything this
+    # study does. Directions, the baseline and every trial are measured on
+    # the model WITH these adapters, and this study's ablation is computed
+    # against the already-ablated weights — as if the earlier stages had
+    # been merged into the GGUF. `export` then writes ONE combined adapter
+    # (base + this study). See also the `chain` command.
+    base_adapters: list[str] = field(default_factory=list)
+    # What KL divergence is measured against when base_adapters is set:
+    #   "base"     - the model with the base adapters (this stage's own cost;
+    #                the starting point has KL 0);
+    #   "original" - the unmodified model (total drift of the whole chain;
+    #                the starting point already has the base adapters' KL).
+    kl_reference: str = "base"            # "base" | "original"
+    # `chain` picks each stage's trial automatically: the lowest keyword rate
+    # among trials with KL <= this (negative = use chain's --max-kl).
+    chain_max_kl: float = -1.0
+
     # Ablation
     row_normalization: str = "pre"        # "none" | "pre" | "full"
     full_normalization_lora_rank: int = 3
@@ -258,6 +292,7 @@ class Settings:
             "expert_mode": ("shared", "grouped", "routing"),
             "adapter_dtype": ("f16", "f32"),
             "stage_b_select": ("pareto", "threshold"),
+            "kl_reference": ("base", "original"),
         }
         for key, valid in enum_keys.items():
             if getattr(s, key) not in valid:
@@ -301,6 +336,14 @@ class Settings:
                 if value:
                     out[f"{kind}_{part}"] = value
         return out
+
+    def base_adapter_ids(self) -> list[dict[str, str]]:
+        """Identity of each base adapter — resolved path + content hash — for
+        cache fingerprints and the study's resume guard. Content-hashed so a
+        re-export of the same trial keeps downstream caches valid, while a
+        DIFFERENT adapter at the same path invalidates them."""
+        return [{"path": str(Path(p).resolve()), "sha256": _file_sha256(p)}
+                for p in self.base_adapters]
 
     def prompt_groups(self, specs: str | list[str]
                       ) -> list[tuple[str, int]] | None:
