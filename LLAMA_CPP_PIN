@@ -4,4 +4,4 @@
 # building, or expect to re-validate.
 # NOTE: the harness itself lives at examples/heretic-eval/ inside the
 # llama.cpp tree as a local (untracked) addition on top of this commit.
-c5a4a0bb832fcdb44487996150b3141490fdff69
+06fa894b15f744d952df69357d4d2591cddac0d3
