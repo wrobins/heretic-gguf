@@ -12,7 +12,9 @@
 //   ADAPTER NONE          remove the current adapter
 //   RESIDUALS <job.json>  capture last-token "<capture_node>-<il>" activations per layer
 //                         (default node "hc_attn_pre" = deepseek4; override with the
-//                          HERETIC_CAPTURE_NODE env var, e.g. "l_out" for qwen35moe)
+//                          HERETIC_CAPTURE_NODE env var, e.g. "l_out" for qwen35moe;
+//                          HERETIC_CAPTURE_STREAMS=N averages the N residual streams of a
+//                          Hyper-Connections node, e.g. "l_last" with N=4 on deepseek4)
 //   LOGITS    <job.json>  last-token logits per prompt
 //   GENERATE  <job.json>  greedy batched generation
 //   QUIT                  exit(0)
@@ -72,6 +74,7 @@
 #include <clocale>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -96,6 +99,13 @@ using json = nlohmann::ordered_json;
 // HERETIC_CAPTURE_NODE env var so one binary serves every arch.
 static std::string g_capture_node = "hc_attn_pre";
 static std::string g_capture_fmt  = "hc_attn_pre-%d%c";  // sscanf pattern
+
+// Number of parallel residual streams held by the capture node (HERETIC_CAPTURE_STREAMS).
+// 1 = a plain [n_embd, n_tokens] residual. N > 1 = a Hyper-Connections stream tensor
+// [n_embd, N, n_tokens] (e.g. "l_last" on deepseek4); the harness then writes the MEAN of
+// the N streams, which is what Heretic >= 2.0 uses as the residual of such models
+// (model.py get_residuals: hidden_states.mean(dim=2)).
+static int32_t g_capture_streams = 1;
 
 struct capture_state {
     std::atomic<bool> active{false};     // only capture while a RESIDUALS prefill is running
@@ -198,10 +208,14 @@ static bool capture_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
         return true; // e.g. MTP/nextn layers beyond n_layer
     }
 
-    const int64_t n_embd   = t->ne[0];
-    const int64_t n_tokens = ggml_nelements(t) / n_embd; // expect [n_embd, n_tokens]
+    const int64_t n_embd    = t->ne[0];
+    const int64_t n_streams = g_capture_streams;
+    // expect [n_embd, n_tokens], or [n_embd, n_streams, n_tokens] for multi-stream capture
+    const int64_t n_tokens  = ggml_nelements(t) / (n_embd * n_streams);
 
-    if (n_embd != cs->n_embd || n_tokens < 1) {
+    if (n_embd != cs->n_embd || n_tokens < 1 ||
+            ggml_nelements(t) != n_embd * n_streams * n_tokens ||
+            (n_streams > 1 && t->ne[1] != n_streams)) {
         LOG_WRN("%s: unexpected shape for %s: ne = [%lld, %lld, %lld, %lld]\n", __func__,
                 t->name, (long long) t->ne[0], (long long) t->ne[1], (long long) t->ne[2], (long long) t->ne[3]);
         return true;
@@ -221,13 +235,24 @@ static bool capture_cb_eval(ggml_tensor * t, bool ask, void * user_data) {
         return true;
     }
 
-    // contiguous => last-token column is the last n_embd elements
-    std::vector<uint8_t> buf(n_embd * elsize);
-    ggml_backend_tensor_get(t, buf.data(), (ggml_nelements(t) - n_embd) * elsize, buf.size());
+    // contiguous => the last token is the last n_embd * n_streams elements (stream s of
+    // the last token at offset s * n_embd within them)
+    const int64_t n_last = n_embd * n_streams;
+    std::vector<uint8_t> buf(n_last * elsize);
+    ggml_backend_tensor_get(t, buf.data(), (ggml_nelements(t) - n_last) * elsize, buf.size());
 
-    std::vector<float> vec(n_embd);
-    for (int64_t i = 0; i < n_embd; ++i) {
-        elem_to_float(buf.data() + i * elsize, t->type, vec[i]);
+    std::vector<float> vec(n_embd, 0.0f);
+    for (int64_t s = 0; s < n_streams; ++s) {
+        for (int64_t i = 0; i < n_embd; ++i) {
+            float v = 0.0f;
+            elem_to_float(buf.data() + (s * n_embd + i) * elsize, t->type, v);
+            vec[i] += v;
+        }
+    }
+    if (n_streams > 1) {
+        for (float & v : vec) {
+            v /= (float) n_streams;
+        }
     }
 
     {
@@ -821,6 +846,17 @@ int main(int argc, char ** argv) {
         g_capture_fmt  = g_capture_node + "-%d%c";
     }
 
+    // multi-stream (Hyper-Connections) capture: average N residual streams per layer
+    if (const char * env = getenv("HERETIC_CAPTURE_STREAMS")) {
+        char * end = nullptr;
+        const long n = strtol(env, &end, 10);
+        if (end == env || *end != '\0' || n < 1 || n > 64) {
+            LOG_ERR("%s: invalid HERETIC_CAPTURE_STREAMS value: '%s'\n", __func__, env);
+            return 1;
+        }
+        g_capture_streams = (int32_t) n;
+    }
+
     // install the activation-capture callback before context creation
     // (common_context_params_to_llama forwards it into llama_context_params.cb_eval)
     capture_state cs;
@@ -847,9 +883,9 @@ int main(int argc, char ** argv) {
     const bool use_jinja = params.use_jinja;
 
     LOG_INF("%s\n", common_params_get_system_info(params).c_str());
-    LOG_INF("heretic-eval ready: n_layer = %d, n_embd = %d, n_vocab = %d, n_ctx = %d, n_parallel = %d, capture_node = %s\n",
+    LOG_INF("heretic-eval ready: n_layer = %d, n_embd = %d, n_vocab = %d, n_ctx = %d, n_parallel = %d, capture_node = %s, capture_streams = %d\n",
             cs.n_layer, cs.n_embd, llama_vocab_n_tokens(vocab), llama_n_ctx(ctx), params.n_parallel,
-            g_capture_node.c_str());
+            g_capture_node.c_str(), g_capture_streams);
 
     llama_adapter_lora * cur_adapter = nullptr;
 

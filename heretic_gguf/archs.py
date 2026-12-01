@@ -19,7 +19,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 # Canonical component names (shared by all archs; same names as Heretic's
 # ablatable components plus the shared-expert extension).
@@ -41,6 +41,16 @@ class ArchSpec:
     response_prefix: str = ""          # default CoT-skip prefix
     capture_point: str = "layer_output"  # "layer_output" | "block_input":
                                        # what the capture node holds per layer
+    capture_streams: int = 1           # residual streams held by capture_node;
+                                       # > 1: the harness averages them
+                                       # (HERETIC_CAPTURE_STREAMS)
+    # Hyper-Connections archs only: the alternative "mean of the residual
+    # streams" capture that Heretic >= 2.0 uses (model.py get_residuals:
+    # hidden_states.mean(dim=2)), selected with residual_streams = "mean".
+    # Empty node = single-stream arch, where "mean" is the default capture.
+    stream_mean_node: str = ""
+    stream_mean_point: str = "layer_output"
+    stream_count: int = 1
     notes: str = ""
 
     def __post_init__(self) -> None:
@@ -48,6 +58,19 @@ class ArchSpec:
             raise ValueError(
                 f"capture_point must be 'layer_output' or 'block_input', "
                 f"got {self.capture_point!r}")
+
+    def with_stream_mean(self) -> "ArchSpec":
+        """The variant of this spec that captures the plain mean of the
+        residual streams (Heretic >= 2.0 semantics) instead of the arch's
+        default capture. A no-op on single-stream archs."""
+        if not self.stream_mean_node:
+            return self
+        return replace(
+            self,
+            capture_node=self.stream_mean_node,
+            capture_point=self.stream_mean_point,
+            capture_streams=self.stream_count,
+        )
 
     @property
     def per_layer_direction_shift(self) -> int:
@@ -109,6 +132,18 @@ def get_arch_spec(arch: str, model: object | None = None) -> ArchSpec:
 # deepseek4 (DeepSeek-V4-Flash-0731) — verified against
 # src/models/deepseek4.cpp and the UD-Q4_K_XL GGUF tensor list.
 
+def _deepseek4(model: object | None) -> ArchSpec:
+    streams = 4  # deepseek4.cpp asserts hc == 4
+    if model is not None:
+        v = getattr(model, "metadata", {}).get("deepseek4.hyper_connection.count")
+        if v is not None:
+            try:
+                streams = int(v)
+            except (TypeError, ValueError):
+                pass
+    return replace(_DEEPSEEK4, stream_count=streams)
+
+
 _DEEPSEEK4 = ArchSpec(
     arch="deepseek4",
     # Hyper-connections x4: the residual is 4 parallel streams; we capture the
@@ -120,6 +155,17 @@ _DEEPSEEK4 = ArchSpec(
     # the last layer.
     capture_node="hc_attn_pre",
     capture_point="block_input",
+    # residual_streams = "mean" (Heretic >= 2.0 semantics): capture the raw
+    # stream tensor at the END of each layer, "l_last-<il>" ([n_embd, hc,
+    # n_tokens], the build_hc_post output after the FFN), and average the hc
+    # streams in the harness. That is a layer OUTPUT, so directions[L] ≡
+    # Heretic's residual_directions[L+1] and per-layer pairing is exact for
+    # every layer including the last (shift 0, like qwen35moe). One
+    # deviation: Heretic's final row is the merged model output (Transformers
+    # replaces the last hidden state); ours is the stream mean there too.
+    stream_mean_node="l_last",
+    stream_mean_point="layer_output",
+    stream_count=4,
     response_prefix="<think></think>",  # reasoning model: skip the CoT block
     tensors={
         # attn_output_a is grouped-low-rank and NOT LoRA-targetable in
@@ -130,7 +176,7 @@ _DEEPSEEK4 = ArchSpec(
         COMPONENT_MLP_DOWN_SHARED: "blk.{layer}.ffn_down_shexp.weight",
     },
 )
-register("deepseek4", lambda model: _DEEPSEEK4)
+register("deepseek4", _deepseek4)
 
 
 # ---------------------------------------------------------------------------

@@ -63,6 +63,17 @@ harness_args = [
 #     sets it automatically; export it yourself when running the harness
 #     binary or llama-server manually.
 
+# Hyper-Connections models (deepseek4: 4 parallel residual streams) — which
+# residual the refusal directions are computed from:
+#   "collapsed" (default): the model's own learned, input-dependent collapse
+#                of the streams at each block input;
+#   "mean":      the plain mean of the streams at each layer output — what
+#                Heretic >= 2.0 does, so pick this to match upstream.
+# No effect on single-stream models. Switching changes the directions and
+# the per-layer pairing: directions are recomputed automatically, but start a
+# fresh study (new study_name / checkpoint dir) instead of resuming.
+# residual_streams = "collapsed"
+
 # Ablation
 row_normalization = "pre"        # "pre" recommended for GGUF; "full" = exact but slow
 adapter_dtype = "f16"
@@ -81,6 +92,33 @@ expert_groups = 8
 # empty for non-reasoning models; the per-arch default usually does the
 # right thing (see heretic_gguf/archs.py).
 # response_prefix = "<think></think>"
+
+# Primary objective (the second objective is always KL divergence):
+#   "keyword_rate" (default): fraction of eval_harmful_prompts responses
+#       containing one of keyword_markers (default: refusal markers, EN+ZH).
+#   "response_length": mean response length in characters over
+#       eval_harmful_prompts (Heretic 2.1's ResponseLength scorer) — minimize
+#       it to make a model terse. Responses shorter than
+#       short_response_threshold characters count as
+#       short_response_score_length, so "say nothing" cannot win.
+# primary_scorer = "keyword_rate"
+# short_response_threshold = 2
+# short_response_score_length = 500
+# response_length_strip = true
+#
+# keyword_markers replaces the default marker list (it must not be empty or
+# contain blank markers); score_name says what the markers measure and is
+# used in logs and the dashboard. See examples/config.nosyco.toml for a
+# complete non-refusal preset (sycophancy reduction).
+# keyword_markers = ["great question", "absolutely right"]
+# score_name = "Responses with sycophancy"
+#
+# Per-dataset system prompts (empty = system_prompt), for presets that elicit
+# a behavior with a persona:
+# good_system_prompt = ""
+# bad_system_prompt = ""
+# eval_harmful_system_prompt = ""
+# eval_harmless_system_prompt = ""
 
 # Two-stage evaluation: every trial is ranked on the cheap stage A set
 # (32 prompts x 64 tokens below); afterwards the selected trials are

@@ -68,6 +68,12 @@ inference with — one GPU, no second copy of the weights, ever.
 - Resumable studies (Optuna journal + cached baseline — a restart skips the
   baseline re-measurement and goes straight to trials), per-trial JSONL logs,
   provenance embedded in exported adapters, live status dashboard.
+- Selected Heretic 2.x additions: the response-length scorer
+  (`primary_scorer = "response_length"`), configurable `score_name` and
+  per-dataset system prompts for non-refusal presets (see
+  [`examples/config.nosyco.toml`](examples/config.nosyco.toml)), and
+  mean-of-streams residuals on Hyper-Connections models
+  (`residual_streams = "mean"`).
 - Supported architectures: `deepseek4`, `qwen35moe` (more via
   `heretic_gguf/archs.py`).
 
@@ -271,6 +277,15 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
 
 ## What is faithfully ported from Heretic
 
+The port was written against Heretic commit `7675b90` (16 commits after
+v1.4.0). The ablation math is unchanged in Heretic 2.1 — it only moved into
+`modifiers/abliteration.py` — so the items below still match upstream.
+Ported from 2.x: the `ResponseLength` scorer, the keyword scorer's
+`score_name` and marker validation, per-dataset system prompts, and the
+Hyper-Connections stream mean (opt-in, see deviation 1). Not ported: the ARA
+modifier (Heretic 2.x's default method), the BERT-classifier and benchmark
+scorers, and automatic response-prefix detection.
+
 - Difference-of-means residual directions on first-token hidden states,
   optional winsorization, optional orthogonalization against the good mean
   (grimjim projected abliteration).
@@ -289,7 +304,11 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
 - Scorers: refusal keyword rate (Heretic's marker list, extended with
   simplified/traditional Chinese refusal markers) on held-out harmful prompts
   with greedy ≤100-token responses; first-token KL divergence against the
-  unablated baseline on held-out harmless prompts.
+  unablated baseline on held-out harmless prompts. Alternatively the first
+  objective can be the mean response length (`primary_scorer =
+  "response_length"`, Heretic 2.1's `ResponseLength` with the same
+  short-response penalty). The primary score is always stored under the
+  `keyword_rate` key in the journal, JSONL log and adapter metadata.
 - Multi-objective TPE (`multivariate=True`, 60 startup trials), journal
   checkpointing, Pareto-front trial selection.
 
@@ -299,6 +318,12 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
    the residual to 4 streams; we capture the collapsed d_model block input
    (`hc_attn_pre-N`) instead of a layer-output hidden state, so per-layer
    scope pairs layer L with `directions[L+1]` and skips the last layer.
+   Heretic ≥ 2.0 instead uses the plain mean of the streams; set
+   `residual_streams = "mean"` to do the same (captures the stream tensor at
+   each layer output, `l_last-N`, averaged by the harness — per-layer pairing
+   is then exact for every layer). The collapsed capture stays the default so
+   existing studies remain valid; the two give different directions, so use a
+   fresh study when switching.
 2. **Quantized numerics.** Directions and Ŵ come from dequantized weights;
    the KL baseline is measured on the quantized model, so the objective is
    self-consistent. Absolute KL values are not comparable to a bf16 Heretic
@@ -332,7 +357,7 @@ meaningful axis, and it is fully supported end-to-end (3-D adapter slices).
 | `harness/examples-CMakeLists.patch` | one-line patch registering the harness in llama.cpp's example build |
 | `config.example.toml` | annotated configuration template |
 | `requirements.txt` | pip dependencies (mirror of `pyproject.toml`) |
-| `examples/` | template user prompt file (custom dataset specs) |
+| `examples/` | template user prompt file (custom dataset specs); `config.nosyco.toml` sycophancy-reduction preset |
 
 ## Known limitations
 

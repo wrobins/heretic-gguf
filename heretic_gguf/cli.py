@@ -24,7 +24,8 @@ from .directions import compute_directions, winsorize
 from .gguf_io import GGUFModel
 from .harness import Harness, read_routing_counts
 from .optimize import Optimizer, pareto_trials, stage_b_scores, trial_summary
-from .scorers import DEFAULT_KEYWORDS, KLDivergence, KeywordRate, Score
+from .scorers import (DEFAULT_KEYWORDS, KLDivergence, KeywordRate,
+                      ResponseLength, Score)
 
 
 def _load_settings(args) -> Settings:
@@ -48,6 +49,11 @@ def _arch_spec(settings: Settings, model: GGUFModel) -> ArchSpec:
     spec = get_arch_spec(model.arch, model)
     if not settings.response_prefix and spec.response_prefix:
         settings.response_prefix = spec.response_prefix
+    if settings.residual_streams == "mean":
+        if settings.capture_node:
+            sys.exit("error: residual_streams = \"mean\" picks the capture "
+                     "node itself; remove the capture_node override")
+        spec = spec.with_stream_mean()
     return spec
 
 
@@ -59,7 +65,17 @@ def _open_harness(settings: Settings, spec: ArchSpec, stderr=None) -> Harness:
     # serves every registered arch (no rebuild per arch).
     capture_node = settings.capture_node or spec.capture_node
     return Harness(settings.harness_binary, args, shm_dir=settings.shm_dir,
-                   stderr=stderr, env_extra={"HERETIC_CAPTURE_NODE": capture_node})
+                   stderr=stderr, env_extra={
+                       "HERETIC_CAPTURE_NODE": capture_node,
+                       "HERETIC_CAPTURE_STREAMS": str(spec.capture_streams),
+                   })
+
+
+def _capture_desc(settings: Settings, spec: ArchSpec) -> str:
+    desc = f"{settings.capture_node or spec.capture_node}-<layer>"
+    if spec.capture_streams > 1:
+        desc += f", mean of {spec.capture_streams} residual streams"
+    return desc
 
 
 def _make_ablater(settings: Settings, model: GGUFModel,
@@ -73,21 +89,46 @@ def _make_ablater(settings: Settings, model: GGUFModel,
         device=settings.ablate_device,
         expert_chunk=settings.expert_chunk,
         seed=settings.seed,
+        # _arch_spec is idempotent; resolving here keeps the capture variant
+        # (per-layer direction pairing) consistent with the directions.
+        spec=_arch_spec(settings, model),
     )
 
 
 def _make_kw_scorer(settings: Settings, harness: Harness,
-                    specs: str | list[str], max_tokens: int) -> KeywordRate:
-    """KeywordRate over one dataset spec or a list of them. Mixed lists
-    (hf: + file:) get a per-origin refusal breakdown in the score display,
+                    specs: str | list[str],
+                    max_tokens: int) -> KeywordRate | ResponseLength:
+    """The primary (generation) scorer — Settings.primary_scorer — over one
+    dataset spec or a list of them. For KeywordRate, mixed lists (hf: +
+    file:) get a per-origin refusal breakdown in the score display,
     e.g. "23/52 = 44% [13/32 (base), 10/20 (user)]"."""
-    return KeywordRate(
-        harness, settings.prompts(specs),
-        keywords=settings.keyword_markers,
-        prefix=settings.response_prefix,
-        max_tokens=max_tokens,
-        groups=settings.prompt_groups(specs),
-    )
+    prompts = settings.prompts(specs, settings.eval_harmful_system_prompt)
+    if settings.primary_scorer == "response_length":
+        return ResponseLength(
+            harness, prompts,
+            prefix=settings.response_prefix,
+            max_tokens=max_tokens,
+            strip_responses=settings.response_length_strip,
+            short_response_threshold=settings.short_response_threshold,
+            short_response_score_length=settings.short_response_score_length,
+            score_name=settings.score_name,
+        )
+    try:
+        return KeywordRate(
+            harness, prompts,
+            keywords=settings.keyword_markers,
+            prefix=settings.response_prefix,
+            max_tokens=max_tokens,
+            groups=settings.prompt_groups(specs),
+            score_name=settings.score_name,
+        )
+    except ValueError as e:
+        sys.exit(f"error: {e}")
+
+
+def _harmless_prompts(settings: Settings) -> list[dict]:
+    return settings.prompts(settings.eval_harmless_prompts,
+                            settings.eval_harmless_system_prompt)
 
 
 def _directions_path(settings: Settings) -> Path:
@@ -104,7 +145,7 @@ def _directions_fingerprint(settings: Settings, model: GGUFModel,
     routing stats, which are collected in the same pass). If any of these
     change, cached directions must be recomputed. Call AFTER _arch_spec so
     per-arch defaults (response_prefix) are already resolved."""
-    return {
+    fp = {
         "model": str(Path(settings.model).resolve()),
         "good_prompts": settings.good_prompts,
         "bad_prompts": settings.bad_prompts,
@@ -120,6 +161,14 @@ def _directions_fingerprint(settings: Settings, model: GGUFModel,
         "harness_binary": settings.harness_binary,
         "harness_args": list(settings.harness_args),
     }
+    # Newer inputs are added only when set, so caches written before these
+    # options existed keep their hash and stay valid.
+    if spec.capture_streams != 1:
+        fp["capture_streams"] = spec.capture_streams
+    for key in ("good_system_prompt", "bad_system_prompt"):
+        if getattr(settings, key):
+            fp[key] = getattr(settings, key)
+    return fp
 
 
 def _fingerprint_hash(fingerprint: dict) -> str:
@@ -170,7 +219,7 @@ def _baseline_fingerprint(settings: Settings) -> dict:
     responses and KL first-token logits measured on the unablated model).
     If any of these change, a cached baseline must be recomputed. Call AFTER
     _arch_spec so per-arch defaults (response_prefix) are already resolved."""
-    return {
+    fp = {
         "model": str(Path(settings.model).resolve()),
         "eval_harmful_prompts": settings.eval_harmful_prompts,
         "eval_harmless_prompts": settings.eval_harmless_prompts,
@@ -184,6 +233,17 @@ def _baseline_fingerprint(settings: Settings) -> dict:
         "harness_binary": settings.harness_binary,
         "harness_args": list(settings.harness_args),
     }
+    # Newer inputs are added only when set, so baselines cached before these
+    # options existed keep their hash and stay valid.
+    for key in ("eval_harmful_system_prompt", "eval_harmless_system_prompt"):
+        if getattr(settings, key):
+            fp[key] = getattr(settings, key)
+    if settings.primary_scorer != "keyword_rate":
+        fp["primary_scorer"] = settings.primary_scorer
+        fp["response_length"] = [settings.response_length_strip,
+                                 settings.short_response_threshold,
+                                 settings.short_response_score_length]
+    return fp
 
 
 def _baseline_cache_status(settings: Settings,
@@ -319,13 +379,15 @@ def _compute_directions(settings: Settings, model: GGUFModel, spec: ArchSpec,
     phase = phase or log
     log(f"model: {model.arch}, {model.n_layers} layers, "
         f"{model.n_experts} experts, d={model.n_embd} "
-        f"(capture: {settings.capture_node or spec.capture_node}-<layer>)")
+        f"(capture: {_capture_desc(settings, spec)})")
     want_routing = settings.expert_mode == "routing"
     if want_routing and model.n_experts <= 0:
         sys.exit("error: expert_mode='routing' but the model has no experts")
     with _open_harness(settings, spec, stderr=harness_stderr) as harness:
-        good = settings.prompts(settings.good_prompts)
-        bad = settings.prompts(settings.bad_prompts)
+        good = settings.prompts(settings.good_prompts,
+                                settings.good_system_prompt)
+        bad = settings.prompts(settings.bad_prompts,
+                               settings.bad_system_prompt)
         phase(f"collecting residuals: {len(good)} good, {len(bad)} bad prompts"
               + (" (+ routing histograms)" if want_routing else ""))
         if want_routing:
@@ -436,13 +498,16 @@ def _study(settings: Settings, model: GGUFModel, spec: ArchSpec,
                     f"prompts x {settings.stage_a_max_response_length} "
                     f"tokens, stage B = full set, {b_sel}")
             kl_scorer = KLDivergence(
-                harness, settings.prompts(settings.eval_harmless_prompts),
+                harness, _harmless_prompts(settings),
                 prefix=settings.response_prefix,
             )
             reporter.kw_denominators = {
                 "full": len(kw_scorer.prompts),
                 "a": len(kw_scorer_a.prompts) if kw_scorer_a else 0,
             }
+            reporter.score_format = kw_scorer.format_value
+            if settings.score_name or settings.primary_scorer != "keyword_rate":
+                reporter.score_label = kw_scorer.label
             harness.set_adapter(None)
             fingerprint = _baseline_fingerprint(settings)
             cache, why = _baseline_cache_status(settings, fingerprint)
@@ -451,7 +516,7 @@ def _study(settings: Settings, model: GGUFModel, spec: ArchSpec,
                 baseline_kw = Score(cache["keyword"]["value"],
                                     cache["keyword"]["display"])
                 reporter.log(f"baseline: loaded cached baseline from "
-                             f"{_baseline_path(settings)} (keyword "
+                             f"{_baseline_path(settings)} ({kw_scorer.label} "
                              f"{baseline_kw.display}) — skipping the "
                              f"baseline generation/logits passes")
                 reporter.baseline(baseline_kw.display)
@@ -705,14 +770,14 @@ def cmd_verify(args) -> None:
             settings.max_response_length,
         )
         kl_scorer = KLDivergence(
-            harness, settings.prompts(settings.eval_harmless_prompts),
+            harness, _harmless_prompts(settings),
             prefix=settings.response_prefix,
         )
         harness.set_adapter(None)
         print("measuring baseline (no adapter)...")
         kl_scorer.init_baseline()
         baseline_kw = kw_scorer.get_score()
-        print(f"baseline keyword rate: {baseline_kw.display}")
+        print(f"baseline {kw_scorer.label}: {baseline_kw.display}")
 
         t0 = time.time()
         print(f"rebuilding trial #{trial.number} with row_normalization='full' "
@@ -735,9 +800,9 @@ def cmd_verify(args) -> None:
     rec_kl = recorded.get("kl_divergence", float("nan"))
     print(f"\nfidelity check, trial #{trial.number} "
           f"('{settings.row_normalization}' recorded vs 'full' re-measured):")
-    print(f"  keyword rate: {rec_kw:.3f} -> {kw.value:.3f} "
+    print(f"  {kw_scorer.label + ':':<13} {rec_kw:.3f} -> {kw.value:.3f} "
           f"(delta {kw.value - rec_kw:+.3f}; baseline {baseline_kw.value:.3f})")
-    print(f"  KL:           {rec_kl:.4f} -> {kl.value:.4f} "
+    print(f"  {'KL:':<13} {rec_kl:.4f} -> {kl.value:.4f} "
           f"(delta {kl.value - rec_kl:+.4f})")
     if abs(kw.value - rec_kw) > 0.05 or abs(kl.value - rec_kl) > 0.05:
         print("  NOTE: material divergence — consider running the study with "
@@ -834,7 +899,7 @@ def cmd_selftest(args) -> None:
     spec = _arch_spec(settings, model)
     print(f"model: {model.arch}, layers={model.n_layers}, "
           f"experts={model.n_experts}, d={model.n_embd}")
-    print(f"  arch spec: capture={settings.capture_node or spec.capture_node}-<layer>, "
+    print(f"  arch spec: capture={_capture_desc(settings, spec)}, "
           f"components={list(spec.all_components)}")
 
     # 1. Dequant sanity of each component tensor on layer 5.

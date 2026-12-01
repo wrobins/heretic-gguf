@@ -78,10 +78,12 @@ class Ablater:
                                        # ≈ 40 MB/expert; keep small — the harness
                                        # occupies most VRAM during optimize)
         seed: int = 42,
+        spec: ArchSpec | None = None,  # resolved spec (capture variant
+                                       # included); None = the arch default
     ):
         assert row_normalization in ("none", "pre", "full")
         self.model = model
-        self.spec: ArchSpec = get_arch_spec(model.arch, model)
+        self.spec: ArchSpec = spec or get_arch_spec(model.arch, model)
         self.directions = directions.to(torch.float32)
         self.row_normalization = row_normalization
         self.full_rank = full_rank

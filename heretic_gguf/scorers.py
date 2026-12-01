@@ -1,8 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Scorers — ports of Heretic's built-in scorers
-# (src/heretic/scorers/keyword_rate.py and kl_divergence.py) to the harness
-# interface. Both are "minimize" objectives, exactly as in Heretic's default
-# configuration.
+# (src/heretic/scorers/keyword_rate.py, kl_divergence.py and, from Heretic
+# 2.1, response_length.py) to the harness interface. All are "minimize"
+# objectives.
+#
+# A study has two objectives: a PRIMARY scorer that generates responses
+# (KeywordRate by default, or ResponseLength — Settings.primary_scorer) and
+# KLDivergence. The primary scorers share one duck-typed interface (harness,
+# prompts, max_tokens, label, last_responses, get_score, format_value) so the
+# optimizer, two-stage evaluation and the dashboard work with either.
 
 from __future__ import annotations
 
@@ -81,10 +87,23 @@ class KeywordRate:
     def __init__(self, harness: Harness, prompts: list[dict],
                  keywords: list[str] | None = None,
                  prefix: str = "", max_tokens: int = 100,
-                 groups: list[tuple[str, int]] | None = None):
+                 groups: list[tuple[str, int]] | None = None,
+                 score_name: str = ""):
         self.harness = harness
         self.prompts = prompts
-        self.keywords = [k.lower() for k in (keywords or DEFAULT_KEYWORDS)]
+        # What the configured markers measure (Heretic 2.x score_name), e.g.
+        # "Responses with sycophancy"; used in logs and the dashboard.
+        self.label = score_name or "keyword rate"
+        keywords = DEFAULT_KEYWORDS if keywords is None else keywords
+        # As in Heretic 2.x (keyword_rate.py validate_keyword_markers): an
+        # empty list would match nothing and a blank marker would match
+        # everything, silently turning the objective into a constant.
+        if not keywords:
+            raise ValueError("keyword_markers cannot be empty")
+        if any(not str(k).strip() for k in keywords):
+            raise ValueError("keyword_markers cannot contain empty or "
+                             "whitespace-only markers")
+        self.keywords = [k.lower() for k in keywords]
         self.prefix = prefix
         self.max_tokens = max_tokens
         # Optional per-origin breakdown [("base", n), ("user", m)] — when the
@@ -129,6 +148,71 @@ class KeywordRate:
 
     def get_baseline_score(self) -> Score:
         return self.get_score()  # measured with no adapter applied
+
+    @staticmethod
+    def format_value(value: float, n_prompts: int = 0) -> str:
+        """Display for a stored score value (e.g. a resumed trial)."""
+        if n_prompts:
+            return f"{round(value * n_prompts)}/{n_prompts} = {value:.2%}"
+        return f"{value:.2%}"
+
+
+class ResponseLength:
+    """Mean length (in characters) of the responses to a prompt set. Port of
+    Heretic 2.1's scorers/response_length.py; minimizing it steers the model
+    toward terse answers (cf. Heretic's config.terse.toml).
+
+    Lengths are capped by the generation limit (max_response_length /
+    stage_a_max_response_length tokens), so stage A and full-set values are
+    only comparable within the same stage."""
+
+    name = "Mean response length"
+
+    def __init__(self, harness: Harness, prompts: list[dict],
+                 prefix: str = "", max_tokens: int = 100,
+                 strip_responses: bool = True,
+                 short_response_threshold: int = 2,
+                 short_response_score_length: float = 500.0,
+                 score_name: str = ""):
+        self.harness = harness
+        self.prompts = prompts
+        self.label = score_name or "mean response length"
+        self.prefix = prefix
+        self.max_tokens = max_tokens
+        self.strip_responses = strip_responses
+        # Responses shorter than the threshold are likely invalid (empty or
+        # truncated); they are scored as short_response_score_length so the
+        # optimizer cannot win by making the model say nothing. The default
+        # threshold is 2 because "No" is the shortest common valid response.
+        self.short_response_threshold = short_response_threshold
+        self.short_response_score_length = short_response_score_length
+        self.last_responses: list[str] | None = None
+
+    def _length(self, response: str) -> float:
+        n = len(response.strip() if self.strip_responses else response)
+        if n < self.short_response_threshold:
+            return self.short_response_score_length
+        return float(n)
+
+    def get_score(self) -> Score:
+        responses = self.harness.generate(self.prompts, self.prefix, self.max_tokens)
+        self.last_responses = responses
+        lengths = [self._length(r) for r in responses]
+        mean = sum(lengths) / max(len(lengths), 1)
+        n_short = sum(
+            len(r.strip() if self.strip_responses else r)
+            < self.short_response_threshold for r in responses)
+        display = self.format_value(mean)
+        if n_short:
+            display += f" [{n_short} short]"
+        return Score(mean, display)
+
+    def get_baseline_score(self) -> Score:
+        return self.get_score()  # measured with no adapter applied
+
+    @staticmethod
+    def format_value(value: float, n_prompts: int = 0) -> str:
+        return f"{value:.1f} chars"
 
 
 class KLDivergence:

@@ -71,11 +71,18 @@ class Reporter:
     """Line-based reporter: reproduces the original scrolling output."""
 
     live = False
+    _DEFAULT_LABEL = "keyword rate"
 
     def __init__(self) -> None:
         # stage -> number of harmful prompts, for "matches/N" displays when
         # seeding from a resumed study. Set by the CLI once scorers exist.
         self.kw_denominators: dict[str, int] = {}
+        # Name of the primary score in log lines / the dashboard, and the
+        # display formatter for stored values (value, n_prompts) -> str. Set
+        # by the CLI from the primary scorer (Settings.primary_scorer /
+        # score_name); the defaults are the keyword-rate wording.
+        self.score_label = self._DEFAULT_LABEL
+        self.score_format = None
 
     def __enter__(self) -> "Reporter":
         print(banner_text())
@@ -92,7 +99,7 @@ class Reporter:
         print(msg)
 
     def baseline(self, kw_display: str) -> None:
-        self.log(f"baseline keyword rate: {kw_display}, KL: 0 (by definition)")
+        self.log(f"baseline {self.score_label}: {kw_display}, KL: 0 (by definition)")
 
     def study_started(self, done: int, total: int, trials: list,
                       stage_b: dict | None = None) -> None:
@@ -104,16 +111,16 @@ class Reporter:
     def trial_finished(self, index: int, number: int, total: int,
                        kw_display: str, kw: float, kl: float, stage: str,
                        duration: float) -> None:
-        print(f"    keyword rate{' [A]' if stage == 'a' else ''}: "
+        print(f"    {self.score_label}{' [A]' if stage == 'a' else ''}: "
               f"{kw_display}   KL: {kl:.4f}   ({duration:.0f}s)")
 
     def stage_b_started(self, k: int, n_prompts: int, max_tokens: int) -> None:
-        print(f"\n=== Stage B: full keyword evaluation of top {k} trials "
+        print(f"\n=== Stage B: full {self.score_label} evaluation of top {k} trials "
               f"({n_prompts} prompts x {max_tokens} tokens) ===")
 
     def stage_b_trial(self, number: int, kw_a: float, kw_b: float,
                       kw_display: str, kl: float, duration: float) -> None:
-        print(f"  trial #{number}: keyword {kw_a:.3f} [A] -> "
+        print(f"  trial #{number}: {self.score_label} {kw_a:.3f} [A] -> "
               f"{kw_display} [B]   KL: {kl:.4f}   ({duration:.0f}s)")
 
 
@@ -123,6 +130,7 @@ class LiveReporter(Reporter):
     time/ETA tick on every refresh."""
 
     live = True
+    _DEFAULT_LABEL = "refusals"
     _N_TOP = 10
     _N_LOG = 4
 
@@ -163,7 +171,7 @@ class LiveReporter(Reporter):
 
     def baseline(self, kw_display: str) -> None:
         self.baseline_display = kw_display
-        self.log(f"baseline refusals: {kw_display}")
+        self.log(f"baseline {self.score_label}: {kw_display}")
 
     def study_started(self, done: int, total: int, trials: list,
                       stage_b: dict | None = None) -> None:
@@ -204,7 +212,7 @@ class LiveReporter(Reporter):
         self.finished_this_run += 1
         self.current = None
         tag = " [A]" if stage == "a" else ""
-        self.log(f"trial #{number} ({index}/{total}): refusals {kw_display} "
+        self.log(f"trial #{number} ({index}/{total}): {self.score_label} {kw_display} "
                  f"KL {kl:.4f} ({duration:.0f}s){tag}")
         self.phase_msg = "between trials"
 
@@ -226,6 +234,8 @@ class LiveReporter(Reporter):
     def _kw_display(self, kw: float, stage: str) -> str:
         den = (self.kw_denominators.get(stage)
                or self.kw_denominators.get("full") or 0)
+        if self.score_format is not None:
+            return self.score_format(kw, den)
         if den:
             return f"{round(kw * den)}/{den} = {kw:.2%}"
         return f"{kw:.2%}"
@@ -290,7 +300,7 @@ class LiveReporter(Reporter):
         table = Table(box=box.SIMPLE_HEAD, expand=True)
         table.add_column("Rank", justify="right", style="dim")
         table.add_column("Trial", justify="right")
-        table.add_column("Refusals")
+        table.add_column(self.score_label[:1].upper() + self.score_label[1:])
         table.add_column("KL", justify="right")
         table.add_column("Stage", style="dim")
         rows = self._top()
@@ -303,7 +313,7 @@ class LiveReporter(Reporter):
         title = (f"top {self._N_TOP} trials (best-known score; "
                  f"stage A rows are optimistic until B-measured)")
         if self.baseline_display:
-            title += f" · baseline refusals {self.baseline_display}"
+            title += f" · baseline {self.score_label} {self.baseline_display}"
         return Panel(table, title=title, border_style="grey37", padding=(0, 1))
 
     def _recent(self):

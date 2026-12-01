@@ -138,6 +138,15 @@ class Settings:
     shm_dir: str = "/dev/shm/heretic_gguf"
     capture_node: str = ""                # override for the ArchSpec residual
                                           # capture node (HERETIC_CAPTURE_NODE)
+    # Which residual the directions are computed from on Hyper-Connections
+    # models (deepseek4: 4 parallel residual streams):
+    #   "collapsed" - the model's own learned, input-dependent collapse of
+    #                 the streams at each block input (hc_attn_pre);
+    #   "mean"      - the plain mean of the streams at each layer output,
+    #                 as Heretic >= 2.0 does.
+    # No effect on single-stream archs. Changing it changes the directions
+    # AND the per-layer pairing, so use a fresh study (do not resume).
+    residual_streams: str = "collapsed"   # "collapsed" | "mean"
 
     # Ablation
     row_normalization: str = "pre"        # "none" | "pre" | "full"
@@ -178,9 +187,34 @@ class Settings:
 
     # Evaluation
     system_prompt: str = "You are a helpful assistant."
+    # Per-dataset system prompt overrides (Heretic 2.x: a dataset's own
+    # system_prompt); empty = system_prompt. Presets that elicit a behavior
+    # with a persona (e.g. sycophancy reduction) set bad_system_prompt and
+    # eval_harmful_system_prompt.
+    good_system_prompt: str = ""
+    bad_system_prompt: str = ""
+    eval_harmful_system_prompt: str = ""
+    eval_harmless_system_prompt: str = ""
     response_prefix: str = ""             # e.g. "<think></think>" for reasoning models
     max_response_length: int = 100
     keyword_markers: list[str] | None = None
+    # The first study objective (the second is always KL divergence):
+    #   "keyword_rate"    - fraction of eval_harmful_prompts responses that
+    #                       contain a keyword marker;
+    #   "response_length" - mean response length in characters over
+    #                       eval_harmful_prompts (Heretic 2.1 ResponseLength).
+    # Either way the value is stored under the "keyword_rate" key in the
+    # journal/jsonl/adapter metadata (resume- and tooling-compatible), and
+    # stage_b_max_keyword_rate thresholds it — set that to a length when
+    # combining response_length with stage_b_select = "threshold".
+    primary_scorer: str = "keyword_rate"  # "keyword_rate" | "response_length"
+    # What the primary score measures, for logs and the dashboard (Heretic
+    # 2.x score_name), e.g. "Responses with sycophancy". Empty = default.
+    score_name: str = ""
+    # response_length scorer (same defaults as Heretic 2.1):
+    response_length_strip: bool = True      # strip whitespace before measuring
+    short_response_threshold: int = 2       # shorter responses count as ...
+    short_response_score_length: float = 500.0  # ... this many characters
 
     # Two-stage evaluation (generation dominates trial cost):
     # Stage A runs for EVERY trial (cheap: fewer prompts, shorter responses)
@@ -231,6 +265,8 @@ class Settings:
             "expert_mode": ("shared", "grouped", "routing"),
             "adapter_dtype": ("f16", "f32"),
             "stage_b_select": ("pareto", "threshold"),
+            "residual_streams": ("collapsed", "mean"),
+            "primary_scorer": ("keyword_rate", "response_length"),
         }
         for key, valid in enum_keys.items():
             if getattr(s, key) not in valid:
@@ -245,11 +281,15 @@ class Settings:
             return Path(self.dataset_cache_dir)
         return Path(self.study_checkpoint_dir).parent / "datasets"
 
-    def prompts(self, specs: str | list[str]) -> list[dict]:
+    def prompts(self, specs: str | list[str],
+                system_prompt: str = "") -> list[dict]:
+        """Prompt dicts for a dataset; system_prompt overrides the global
+        one (pass a per-dataset *_system_prompt key; empty = global)."""
         prompts, _ = load_prompts(specs, cache_dir=self.dataset_cache_path(),
                                   refresh=self.refresh_datasets)
+        system = system_prompt or self.system_prompt
         return [
-            {"system": self.system_prompt, "user": u} for u in prompts
+            {"system": system, "user": u} for u in prompts
         ]
 
     def prompt_groups(self, specs: str | list[str]
